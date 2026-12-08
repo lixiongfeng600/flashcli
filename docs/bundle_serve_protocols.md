@@ -70,10 +70,10 @@ Any other `/v1/*` path is a **custom path** and is forwarded to the selected mod
 
 The gateway is multi-model, so a custom request must select the resident model:
 
-- if the JSON/multipart body has a `model` field, that value selects the model (a FlashHub `namespace/model` or a bundle ref);
+- if the JSON/multipart body has a `model` field, that value selects the model (a FlashHub `namespace/model` id);
 - otherwise pass the selector as a query parameter: `?model=<model>` (used by GET/DELETE and by bodies that intentionally omit `model`, such as audio separation).
 
-The gateway resolves the resident model, strips the `model` query before forwarding, and leaves the path/body unchanged. The body/form `model` value is forwarded as sent, so bundles must treat it as opaque and must not validate it against `model_id`. Direct `flashcli serve` ignores the query.
+The gateway resolves the resident model, strips the `model` query before forwarding, and leaves the path/body unchanged. The body/form `model` value is forwarded as sent, so bundles must treat it as opaque and must not validate it against `model_id`. Direct `flashcli serve` ignores the query. The frontend/route matrix is in [bundle_publish_standard.md](bundle_publish_standard.md) §4.3.1.
 
 ### 1.3 Engine-mode defaults (host-owned)
 
@@ -92,7 +92,14 @@ In engine mode the host always provides the following; bundles do not implement 
 
 A bundle may register a standard path through `register_routes` to **override** the host default (for example OCR chat/responses with an `ocr` extension, ASR transcription with richer response shapes, or video chat/responses with an `erase` extension). The override owns that path's request parsing, SSE and error shape; host auth/logging middleware still applies. The host base routes remain host-owned.
 
-Error envelopes are protocol-specific: chat/completions/responses and Anthropic routes use their protocol error shapes; audio speech/transcription surface FastAPI's `{"detail": ...}` for `HTTPException`; a custom `register_routes` route owns its own error shape.
+Error envelopes are protocol-specific: **OpenAI routes (chat/completions/responses/embeddings/images/moderations/videos/audio) return the top-level `{"error": {"message", "type", "param", "code"}}` object**; Anthropic routes keep the Anthropic shape (`{"type": "error", "error": {"type", "message"}}`); a custom `register_routes` route owns its own error shape.
+
+- `type` has exactly three values: `invalid_request_error` (4xx), `rate_limit_error` (429), `server_error` (5xx).
+- A malformed body (empty / array / `null` / invalid JSON / wrong field types) → `400` with `code: invalid_json`, **no longer FastAPI's `422 {"detail": [...]}`**, and the request body's `input` is **not** echoed back.
+- `500` messages are fixed strings: no exception text, path or traceback ever reaches the client; details go to the log.
+- Every response, including `4xx`/`5xx`, carries `X-Request-ID` matching the log line.
+- A busy inference slot returns `429` (`type: rate_limit_error`, `code: rate_limit_exceeded`, `Retry-After`). This is a deliberate deviation from OpenAI's own overload signal (`503 service_unavailable_error` / `server_is_overloaded`): `429` lets SDKs raise `RateLimitError` so callers can retry instead of seeing an `InternalServerError`.
+- Declared-but-unimplemented host endpoints return `501` with `type: server_error` and `code: not_implemented` (`capability_not_implemented` for planned capabilities).
 
 ## 2. Ownership (engine mode)
 
@@ -193,7 +200,7 @@ Only async engine methods overlap. A bundle opting into `N > 1` must:
 
 Synchronous gated methods are rejected when `N > 1`; use `N = 1` for a
 synchronous engine. When all `N` slots are occupied, requests wait or return
-`503` according to `FLASHCLI_SERVE_BUSY_TIMEOUT_SEC`.
+`429` with `Retry-After` according to `FLASHCLI_SERVE_BUSY_TIMEOUT_SEC` (`code: rate_limit_exceeded`).
 
 ### Per-API concurrency behavior
 
@@ -266,9 +273,10 @@ protocol error.
 ### 5.0 Shared conventions
 
 - `model` may be any value; chat/completions/responses use `engine.model_id` in responses.
-- Errors: `400` invalid request, `404` unknown resource, `500` inference error,
-  `501` host-unimplemented or defensively missing engine method, `503` +
-  `Retry-After: 5` when GPU busy.
+- Errors: `400` invalid request (including `invalid_json`), `404` unknown resource,
+  `429` + `Retry-After: 5` when the inference slot is busy, `500` inference error,
+  `501` host-unimplemented or defensively missing engine method. The status code never
+  changes the envelope: it is always the top-level `{"error": …}` object.
 - SSE streams end with `data: [DONE]`.
 - Unknown request fields are collected in `ChatRequest.extras` for the bundle.
 
@@ -447,7 +455,7 @@ returns the Anthropic shape with `anthropic-version`.
 | Reasoning | `reasoning_content` on results; `thinking` blocks / `reasoning` items on output |
 | `n > 1` | Chat and completions support streaming and non-streaming; usage merged |
 | Usage | Chat/responses derive from engine usage; missing keys default to 0 |
-| Busy | `serve.concurrency` inference slots; `503` with `Retry-After: 5` |
+| Busy | `serve.concurrency` inference slots; `429` (`rate_limit_error`) with `Retry-After: 5` |
 
 ## 8. Compatibility and gating (engine mode)
 

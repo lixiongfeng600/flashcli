@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/aodianyun/flashcli/go/internal/flashhub"
@@ -11,17 +12,54 @@ import (
 	"github.com/aodianyun/flashcli/go/internal/runtime"
 )
 
+func refVersion(r string) string {
+	if i := strings.LastIndex(r, ":"); i >= 0 && i < len(r)-1 {
+		return r[i+1:]
+	}
+	return ""
+}
+
+func rewriteMarker(t *testing.T, bundleDir string, edit map[string]any) {
+	t.Helper()
+	path := filepath.Join(bundleDir, flashhub.MarkerName)
+	blob, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var marker map[string]any
+	if err := json.Unmarshal(blob, &marker); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range edit {
+		marker[key] = value
+	}
+	blob, err = json.Marshal(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, blob, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeTestMarker(t *testing.T, key, ref, weightsKey string) string {
 	t.Helper()
 	dir := filepath.Join(paths.Bundles(), filepath.FromSlash(key))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	name := ref
+	version := refVersion(ref)
+	if i := strings.LastIndex(name, ":"); i > 0 {
+		name = name[:i]
+	}
 	marker := map[string]any{
-		"ref":         ref,
-		"cache_key":   key,
-		"bundle_root": dir,
-		"weights_key": weightsKey,
+		"ref":           ref,
+		"cache_key":     key,
+		"bundle_root":   dir,
+		"weights_key":   weightsKey,
+		"model_name":    name,
+		"model_version": version,
 	}
 	blob, err := json.Marshal(marker)
 	if err != nil {

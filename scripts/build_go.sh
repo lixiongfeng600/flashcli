@@ -37,7 +37,7 @@ targets=("${FLASHCLI_GO_TARGETS:-linux/amd64 linux/arm64}")
 for target in ${targets[*]}; do
   goos="${target%%/*}"
   goarch="${target##*/}"
-  for cmd in flashcli flashserver; do
+  for cmd in flashcli flashserver flashserver-agent; do
     name="${cmd}-${goos}-${goarch}"
     echo "building $name ..."
     ( cd "$ROOT/go" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
@@ -62,6 +62,11 @@ for target in ${FLASHCLI_SETUP_WINDOWS_TARGETS:-windows/amd64}; do
   ( cd "$ROOT/go" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
       "$GO" build -trimpath -buildvcs=false -ldflags "-s -w -X ${GO_PKG}=${VERSION}" \
       -o "$OUT/$name" ./cmd/flashserver-setup )
+  agent_name="flashserver-agent-${goos}-${goarch}.exe"
+  echo "building $agent_name ..."
+  ( cd "$ROOT/go" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+      "$GO" build -trimpath -buildvcs=false -ldflags "-s -w -X ${GO_PKG}=${VERSION}" \
+      -o "$OUT/$agent_name" ./cmd/flashserver-agent )
 done
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -73,5 +78,7 @@ else
   exit 1
 fi
 ( cd "$OUT" && "${sha_cmd[@]}" flashcli-* flashserver-* > sha256sums.txt )
+# Normalize the binary-mode marker some sha256sum builds emit (`hash *name`).
+sed -i -E 's/^([0-9a-fA-F]{64}) \*/\1  /' "$OUT/sha256sums.txt"
 echo "artifacts in $OUT:"
 ls -1 "$OUT"

@@ -16,10 +16,24 @@ serve。未列出的变量**无效**。布尔开关：`1`、`true`、`yes`、`on
 | `FLASHCLI_RUNTIMES_DIR` | `$FLASHCLI_HOME/runtimes` | bundle venv 与 `.runtime.json` marker。 |
 | `FLASHCLI_BUNDLES_DIR` | `$FLASHCLI_HOME/bundles` | 同步后的 bundle 树与 `.flashcli_bundle.json` marker（`<dir>/<name>/<version>`，所有 environments 共享）。 |
 | `FLASHCLI_MODELS_DIR` | `$FLASHCLI_HOME/models` | v4 权重 store（`<dir>/store/<source>/<repo>@<revision>-<hash>/`；extra weights 默认 `extra/<key>/`），含主机预期集 `.flashcli_download.json` 与 `.flashcli_download.incomplete` 标记。 |
-| `FLASHCLI_FLASHHUB_API` | `https://flashhub-api.aodianyun.com/api/v1/repos` | bundle ref 与 python-standalone 的 FlashHub API 基址；浏览 [flashhub.top](https://flashhub.top)。 |
+| `FLASHCLI_FLASHHUB_API` | `https://flashhub-api.aodianyun.com/api/v1/repos` | 模型/bundle 解析使用的 FlashHub API 基址；浏览 [flashhub.top](https://flashhub.top)。 |
 | `FLASHCLI_FLASHHUB_WEB_API` | `https://flashhub-api.aodianyun.com/api/v1` | FlashHub web API 基址，用于目录/设备/模型解析（`/models`、`/devices`、`/tags`）。只覆盖 `FLASHCLI_FLASHHUB_API` 时，会去掉 `/repos` 自动推导。 |
 | `FLASHCLI_DEVICE_ID` | 未设置 | 可选的内部 FlashHub device_id 最终覆盖值；公开 API 不暴露，flashserver 也不会写盘。 |
+| `FLASHCLI_HARDWARE_VENDOR` / `_MODEL` / `_SERIAL` | 未设置 | 设备上报的可选原始 DMI 覆盖值。Windows 管理的 WSL 由 setup 注入 Windows 主机值；直连 WSL/Linux 读取 `/sys/class/dmi/id`。公开 API 不暴露。 |
 | `FLASHCLI_GO_RELEASE_BASE` | 未设置 | `install.sh` 与 `flashcli upgrade` 的 release 资产根地址（用于本地镜像或验收 HTTP 服务），需包含 `v<version>/<asset>` 与 `v<version>/sha256sums.txt`。 |
+| `FLASHCLI_WSL_DISTRO` | 未设置 → `flashserver_test_ubuntu24`（在 `D:\WSL` 下创建/复用） | Windows 测试/release 使用的显式 WSL 发行版。未设置时 runner 会从已准备的 `Ubuntu-24.04` 模板克隆出一次性测试发行版；详见下方测试说明。 |
+| `FLASHCLI_WSL_USER` | `root` | 委派 Linux 运行时使用的 WSL 用户。强制安装 smoke 需要 root 权限；自定义用户必须能够安装软件包并管理 `flashserver`。 |
+
+两个 `FLASHCLI_WSL_*` 变量由 Windows 测试 runner（`scripts/test.py`）读取，Go host 不读取。
+
+测试专用变量见 [testing_standard.zh-CN.md](testing_standard.zh-CN.md) §5/§9 与
+[release_verification_standard.zh-CN.md](release_verification_standard.zh-CN.md) §3。
+常用：`FLASHCLI_TEST_WSL_ROOT`（默认 `D:/WSL`）、`FLASHCLI_TEST_WSL_SOURCE`
+（`auto|clone|rootfs`）、`FLASHCLI_TEST_WSL_CREATE`、`FLASHCLI_TEST_WSL_RESET`、
+`FLASHCLI_TEST_WSL_ROOTFS`、`FLASHCLI_TEST_WSL_INSTALLER_DISTRO`、
+`FLASHCLI_ALLOW_HOST_WSL`、`FLASHCLI_ALLOW_HOST_INSTALL_SMOKE`、
+`FLASHCLI_TEST_HEARTBEAT_S`。Linux **安装包构建**仍要求 Ubuntu 22.04 基线；请使用
+22.04 Linux/WSL 构建机，或为打包 target 显式设置 `FLASHCLI_WSL_DISTRO`。
 
 `~/.flashcli` 只存运行数据。host 二进制装到 `/usr/local/bin`（root）或
 `~/.local/bin`（普通用户）；`--from-source` 的源码默认在 `~/.flashcli/src`。
@@ -41,8 +55,10 @@ serve。未列出的变量**无效**。布尔开关：`1`、`true`、`yes`、`on
 `.so`、检查 host glibc/libstdc++，并确保 CUDA userland（`libcublas`/`libcudart`）——宿主已提供则
 直接用宿主 loader，否则把匹配的 `nvidia-*` wheel 装进 bundle venv。
 
-native bundle 的 host ABI 检查使用 `readelf` 或 `objdump`。两者都不存在时，host 会在
-root 且系统自动安装开启时安装 `binutils`，否则明确报错并给出安装提示，不会静默跳过 ABI 检查。
+native bundle 的 host ABI 检查在进程内解析 ELF `.gnu.version_r` 段，不依赖
+`readelf`/`objdump`/`binutils`，ABI 检查本身不会执行 `apt-get`（因此时钟漂移或受限的
+软件源不会阻塞 preload）。`FLASHCLI_AUTO_INSTALL_SYSTEM` 仍只控制 bundle 声明的
+构建能力（例如 C/C++ 编译器）的安装。
 
 ## 权重下载
 
@@ -91,7 +107,8 @@ ModelScope：
 FLASHCLI_M314DL_BIN
 → PATH 中的 m314dl
 → ~/.flashcli/tools/m314dl/<version>/m314dl
-→ 从 Gitee 镜像、再从上流 GitHub Release 下载
+→ 按需下载：国内镜像开启时 Gitee 镜像 → 上游 GitHub；
+  未开启时 GitHub → Gitee 镜像
 → 内置下载器
 ```
 
@@ -105,13 +122,13 @@ m314dl **不会随 flashcli 发布**。按需下载固定版本，用
 `go/internal/m314dl/m314dl.go` 内置的 SHA-256 校验（未知版本使用 release 的
 `checksums.txt`），安装后离线可用。维护者用
 `bash scripts/mirror_m314dl.sh --upload` 把版本镜像到 Gitee
-（`aodiansoft/flashcli` 的 `tools-m314dl-v<version>` tag）。
+（独立仓库 `aodiansoft/flashcli-tools` 的 `tools-m314dl-v<version>` tag）。
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `FLASHCLI_M314DL_BIN` | 无 | 显式指定 m314dl；跳过解析和下载。 |
 | `FLASHCLI_M314DL_VERSION` | `0.3.19` | 未安装时按需下载的版本。 |
-| `FLASHCLI_M314DL_BASE` | Gitee 镜像，再 GitHub | 逗号分隔的 release 基地址；每个地址需提供对应平台压缩包和 `checksums.txt`。 |
+| `FLASHCLI_M314DL_BASE` | 随镜像开关（Gitee↔GitHub） | 逗号分隔的 release 基地址，排在默认顺序之前；每个地址需提供对应平台压缩包和 `checksums.txt`。 |
 | `FLASHCLI_M314DL_SHA256` | 内置 | 覆盖当前平台压缩包的期望 SHA-256。 |
 | `FLASHCLI_M314DL_AUTO_INSTALL` | `1` | 设为 `0` 时只解析，不下载 m314dl。 |
 
@@ -119,7 +136,7 @@ m314dl **不会随 flashcli 发布**。按需下载固定版本，用
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `FLASHCLI_BUNDLE_PIP_SPEC` | — | 装进 bundle venv 的 `flashcli-bundle[infer]` pip spec（如本地 `…/flashcli-bundle[infer]`）。优先级最高。 |
+| `FLASHCLI_BUNDLE_PIP_SPEC` | — | 装进 bundle venv 的 `flashcli-bundle[infer]` pip spec。安装包写的是内置 `flashcli_bundle-<version>-py3-none-any.whl[infer]`；也支持本地 `…/flashcli-bundle[infer]` 源码目录（该目录必须可写：pip/uv 会在原地构建）。优先级最高。 |
 | `FLASHCLI_INSTALL_REPO` / `FLASHCLI_INSTALL_REF` | 来自 `~/.flashcli/install.env` | 发布安装时 `flashcli-bundle[infer]` 的 git 回退来源；发布安装会把 ref 固定到发布 tag（`v<version>`），升级后任意 `flashcli` 命令都会重新固定；源码构建改写 `FLASHCLI_BUNDLE_PIP_SPEC`。 |
 | `FLASHCLI_INSTALL_COMMIT` | 来自 `~/.flashcli/install.env` | 源码构建 commit（诊断用，不参与解析）。 |
 | `FLASHCLI_BASE_PYTHON` | 自动 | bundle venv 的基础解释器。 |
@@ -153,10 +170,16 @@ Standalone Python 自动供给（当 bundle `python_abi` 缺失）：
 | `FLASHCLI_AUTO_INSTALL_BUNDLE_PYTHON` | `1` | 自动把 python-build-standalone 装到 `$FLASHCLI_HOME/python/`。`0` 关闭。 |
 | `FLASHCLI_PYTHON_ROOT` | `$FLASHCLI_HOME/python` | standalone Python 前缀。 |
 | `FLASHCLI_PYTHON_ENV` | `$FLASHCLI_HOME/python-runtime.env` | 写入 `FLASHCLI_PY<abi>_BIN=…` 的 env 文件。 |
-| `FLASHCLI_PYTHON_REPO` | `{FLASHCLI_FLASHHUB_API}/flashcli-bundle/python-standalone:1.0.0` | python-standalone repo URL。 |
-| `FLASHCLI_PYTHON_STANDALONE_URL` | — | 直接指定 tarball URL（覆盖 manifest 解析）。 |
-| `FLASHCLI_PYTHON_STANDALONE_MANIFEST` | — | 本地 `python-standalone.json` 路径。 |
+| `FLASHCLI_PYTHON_MIRROR_BASE` | `https://gitee.com/aodiansoft/flashcli-tools/releases/download/tools-python-standalone-v%s` | Gitee 工具镜像（`%s` 为 python-build-standalone tag）。可指向私有镜像；该地址需在压缩包旁提供带 `sha256` 的 `python-standalone.json`。 |
 | `FLASHCLI_PYTHON_STANDALONE_TAG` | `20260602` | python-build-standalone tag。 |
+| `FLASHCLI_PYTHON_STANDALONE_GITHUB_API` | `https://api.github.com` | 上游 Release API。 |
+| `FLASHCLI_PYTHON_STANDALONE_GITHUB_REPO` | `astral-sh/python-build-standalone` | 上游 Release 仓库。 |
+
+bundle `python_abi` 的解析顺序：
+`FLASHCLI_PY<abi>_BIN` → `$FLASHCLI_HOME/python/<3.x>/bin` → PATH 中版本匹配的
+`python3.12` → `FLASHCLI_BASE_PYTHON` → 按需安装：国内镜像开启时 **Gitee 工具镜像
+→ GitHub**，未开启时 **GitHub → Gitee 工具镜像**（均校验 SHA256SUMS）。系统已有
+精确 minor 版本时不会下载；Ubuntu 24.04 通常可直接满足 `python_abi=312`。
 
 ## 行为与升级
 
@@ -171,7 +194,6 @@ Standalone Python 自动供给（当 bundle `python_abi` 缺失）：
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
 | `FLASHCLI_BIN` | 与 `flashserver` 同目录 | 守护进程启动 serve 子进程时使用的 `flashcli` 二进制；`modelrun` 在二进制不在旁边或 `PATH` 中时也用它。 |
-| `FLASHCLI_API_BASE` | `http://127.0.0.1:8790/v1` | `flashcli app` 写入 setup 的网关地址；仅客户端使用。守护进程通过参数传 `{base_url}`，不导出该变量。 |
 | `FLASHCLI_SETUP_PYTHON` | `python3` / `python` | 运行应用 `setup.scripts` 的解释器；默认解释器无法运行时设置。 |
 
 ## 镜像（国内友好）
@@ -233,7 +255,7 @@ engine 模式**不**设置 `FLASHCLI_CHECKPOINT`（权重经 `RunEngine.load(...
 | `HF_DATASETS_OFFLINE` | `1`（host 设置） | 同上（`datasets`）。 |
 | `FLASHCLI_SERVE_LOG_LEVEL` | `INFO` | `flashcli serve` 应用日志级别。 |
 | `FLASHCLI_UVICORN_LOG_LEVEL` | `info` | Uvicorn 日志级别。 |
-| `FLASHCLI_SERVE_BUSY_TIMEOUT_SEC` | `0` | 引擎忙时等待空闲推理槽位的最长秒数；超时返回 `503`（`0` = 忙时立即失败）。 |
+| `FLASHCLI_SERVE_BUSY_TIMEOUT_SEC` | `0` | 引擎忙时等待空闲推理槽位的最长秒数；超时返回 `429`（`0` = 忙时立即失败）。 |
 
 ## 内部（entry 代码不要依赖）
 

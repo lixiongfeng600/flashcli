@@ -4,6 +4,8 @@ package host
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,43 +19,141 @@ import (
 	"github.com/aodianyun/flashcli/go/internal/weights"
 )
 
-// Model is a locally cached bundle/model view for the HTTP API.
-type Model struct {
-	Ref           string   `json:"ref"`
-	CacheKey      string   `json:"cache_key"`
-	Variant       string   `json:"variant,omitempty"`
-	BundleCached  bool     `json:"bundle_cached"`
-	WeightsCached bool     `json:"weights_cached"`
-	Serve         bool     `json:"serve"`
-	Capabilities  []string `json:"capabilities"`
-	BundleBytes   int64    `json:"bundle_bytes"`
-	RuntimeID     string   `json:"runtime_id,omitempty"`
-	RuntimeBytes  int64    `json:"runtime_bytes"`
-	WeightsBytes  int64    `json:"weights_bytes"`
-	WeightsKey    string   `json:"weights_key,omitempty"`
-	Directory     string   `json:"directory"`
-	WeightsSource string   `json:"weights_source,omitempty"`
-	WeightsRepo   string   `json:"weights_repo,omitempty"`
-	WeightsRev    string   `json:"weights_revision,omitempty"`
+// ModelReady reports whether ref is present in the same local cache view that
+// /api/v1/models serves, with a usable bundle and complete weights. Pull calls
+// this after preparing so a successful pull guarantees the model is visible;
+// callers (CLI pull, flashserver app install) do not need their own readiness
+// checks.
+func ModelReady(refStr string) error {
+	return modelReady(refStr, refStr)
 }
 
-// Area is one cache area for /v1/storage.
+// modelReady is ModelReady with a separate display label: readiness matches the
+// internal bundle ref, while the error names the external model id when the
+// caller has one. Job events and logs must never expose the internal ref.
+func modelReady(refStr, label string) error {
+	refStr = strings.TrimSpace(refStr)
+	if refStr == "" {
+		return fmt.Errorf("model ref is required")
+	}
+	label = strings.TrimSpace(label)
+	if label == "" {
+		label = refStr
+	}
+	markers, err := readMarkers()
+	if err != nil {
+		return err
+	}
+	for _, marker := range markers {
+		ref := stringValue(marker["ref"])
+		key := stringValue(marker["cache_key"])
+		if ref != refStr && key != refStr {
+			continue
+		}
+		root := stringValue(marker["bundle_root"])
+		if !bundleRootUsable(root) {
+			return fmt.Errorf("model %s is not ready: bundle is missing", label)
+		}
+		weightsKey := markerWeightsKey(marker, key, root)
+		ready, _, _, _ := weightsInfo(weightsKey, root, stringValue(marker["variant"]))
+		if !ready {
+			return fmt.Errorf("model %s is not ready: weights are incomplete", label)
+		}
+		return nil
+	}
+	return fmt.Errorf("model %s is not visible in the local model cache", label)
+}
+
+// Area is one cache area for /v1/storage. A rollup area is informational and
+// already included in another area; clients must not add it to the total.
 type Area struct {
-	Name  string `json:"name"`
-	Path  string `json:"path"`
-	Bytes int64  `json:"bytes"`
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	Bytes  int64  `json:"bytes"`
+	Rollup bool   `json:"rollup,omitempty"`
 }
 
-// ListModels returns locally cached bundle/model entries with readiness and
-// serve capability. The public FlashHub catalog is served separately by the
-// server's /v1/catalog proxy.
-func ListModels() ([]Model, error) {
+// CachedBundle is one synced bundle for the CLI cache view. The CLI operates on
+// bundle refs only; model identity is a flashserver concept.
+type CachedBundle struct {
+	Ref           string
+	BundleCached  bool
+	WeightsCached bool
+	BundleBytes   int64
+	RuntimeID     string
+	RuntimeBytes  int64
+	WeightsBytes  int64
+	WeightsKey    string
+}
+
+// BundleRef is one cached bundle marker without size/capability probing. It is
+// the cheap lookup row for identity/ref queries.
+type BundleRef struct {
+	Marker     map[string]any
+	Ref        string
+	CacheKey   string
+	Variant    string
+	DeviceTag  string
+	BundleRoot string
+}
+
+// BundleRow is one raw cached-bundle marker for the model view. It carries no
+// model identity: modelview derives that from Marker/Ref.
+type BundleRow struct {
+	Marker        map[string]any
+	Ref           string
+	CacheKey      string
+	Variant       string
+	DeviceTag     string
+	BundleRoot    string
+	BundleCached  bool
+	WeightsCached bool
+	Serve         bool
+	Capabilities  []string
+	BundleBytes   int64
+	RuntimeID     string
+	RuntimeBytes  int64
+	WeightsBytes  int64
+	WeightsKey    string
+	Directory     string
+	WeightsSource string
+	WeightsRepo   string
+	WeightsRev    string
+}
+
+// ListCachedBundles returns one row per cached bundle marker, sorted by bundle
+// ref. Rows are physical caches: there is no model-id grouping and no model
+// identity is exposed, so a bundle synced by ref is always visible.
+func ListCachedBundles() ([]CachedBundle, error) {
+	rows, err := ListBundleRows()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]CachedBundle, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, CachedBundle{
+			Ref:           row.Ref,
+			BundleCached:  row.BundleCached,
+			WeightsCached: row.WeightsCached,
+			BundleBytes:   row.BundleBytes,
+			RuntimeID:     row.RuntimeID,
+			RuntimeBytes:  row.RuntimeBytes,
+			WeightsBytes:  row.WeightsBytes,
+			WeightsKey:    row.WeightsKey,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Ref < out[j].Ref })
+	return out, nil
+}
+
+// ListBundleRefs scans every cached bundle marker without probing sizes or
+// capabilities. It is the single cache walker for identity/ref lookups.
+func ListBundleRefs() ([]BundleRef, error) {
 	markers, err := readMarkers()
 	if err != nil {
 		return nil, err
 	}
-	runtimes := readRuntimeIndex()
-	out := make([]Model, 0, len(markers))
+	out := make([]BundleRef, 0, len(markers))
 	for _, marker := range markers {
 		key := stringValue(marker["cache_key"])
 		if key == "" {
@@ -63,21 +163,45 @@ func ListModels() ([]Model, error) {
 		if ref == "" {
 			ref = key
 		}
-		variant := stringValue(marker["variant"])
-		bundleRoot := stringValue(marker["bundle_root"])
-		bundleOK := bundleRootUsable(bundleRoot)
-		weightsKey := markerWeightsKey(marker, key, bundleRoot)
-		weightsOK, source, repo, rev := weightsInfo(weightsKey, bundleRoot, variant)
-		runtimeID := markerRuntimeID(marker, runtimes)
-		out = append(out, Model{
-			Ref:           ref,
-			CacheKey:      key,
-			Variant:       variant,
+		out = append(out, BundleRef{
+			Marker:     marker,
+			Ref:        ref,
+			CacheKey:   key,
+			Variant:    stringValue(marker["variant"]),
+			DeviceTag:  stringValue(marker["device_tag"]),
+			BundleRoot: stringValue(marker["bundle_root"]),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CacheKey < out[j].CacheKey })
+	return out, nil
+}
+
+// ListBundleRows scans every cached bundle marker with its disk/readiness view.
+// It is shared by the CLI ref view and the flashserver model view.
+func ListBundleRows() ([]BundleRow, error) {
+	refs, err := ListBundleRefs()
+	if err != nil {
+		return nil, err
+	}
+	runtimes := readRuntimeIndex()
+	out := make([]BundleRow, 0, len(refs))
+	for _, item := range refs {
+		bundleOK := bundleRootUsable(item.BundleRoot)
+		weightsKey := markerWeightsKey(item.Marker, item.CacheKey, item.BundleRoot)
+		weightsOK, source, repo, rev := weightsInfo(weightsKey, item.BundleRoot, item.Variant)
+		runtimeID := markerRuntimeID(item.Marker, runtimes)
+		out = append(out, BundleRow{
+			Marker:        item.Marker,
+			Ref:           item.Ref,
+			CacheKey:      item.CacheKey,
+			Variant:       item.Variant,
+			DeviceTag:     item.DeviceTag,
+			BundleRoot:    item.BundleRoot,
 			BundleCached:  bundleOK,
 			WeightsCached: weightsOK,
-			Serve:         bundleOK && bundleServes(bundleRoot),
-			Capabilities:  bundleServeCapabilities(bundleRoot),
-			BundleBytes:   dirSize(filepath.Join(paths.Bundles(), filepath.FromSlash(key))),
+			Serve:         bundleOK && bundleServes(item.BundleRoot),
+			Capabilities:  bundleServeCapabilities(item.BundleRoot),
+			BundleBytes:   dirSize(filepath.Join(paths.Bundles(), filepath.FromSlash(item.CacheKey))),
 			RuntimeID:     runtimeID,
 			RuntimeBytes:  runtimeSize(runtimeID),
 			WeightsBytes:  dirSize(filepath.Join(paths.Models(), filepath.FromSlash(weightsKey))),
@@ -88,8 +212,31 @@ func ListModels() ([]Model, error) {
 			WeightsRev:    rev,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CacheKey < out[j].CacheKey })
 	return out, nil
+}
+
+// MarkerModelIDs returns the model_ids aliases recorded in a marker.
+func MarkerModelIDs(marker map[string]any) []string {
+	return modelAliases(marker)
+}
+
+func modelAliases(marker map[string]any) []string {
+	out := make([]string, 0, 2)
+	switch raw := marker["model_ids"].(type) {
+	case []any:
+		for _, value := range raw {
+			if s, ok := value.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+	case []string:
+		for _, s := range raw {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 // runtimeIndex maps cached bundles back to their per-bundle runtime directory.
@@ -191,6 +338,150 @@ func Storage() []Area {
 			Bytes: bytes["cache"] + bytes["tools"] + bytes["python"],
 		},
 	}
+}
+
+// StorageForDevice is Storage plus an informational rollup row for model cache
+// entries that are not visible to the current device. The rollup bytes are
+// already included in bundles/models/runtimes; clients must not add the row to
+// the total.
+func StorageForDevice(deviceTag string) []Area {
+	areas := Storage()
+	areas = append(areas, Area{
+		Name:   "stale_models",
+		Path:   filepath.ToSlash(filepath.Join(paths.Home(), "{bundles,models,runtimes}")),
+		Bytes:  staleModelCacheBytes(deviceTag),
+		Rollup: true,
+	})
+	return areas
+}
+
+// staleModelCacheBytes returns the bytes of cache entries that belong to a
+// previous device or are unidentifiable legacy entries, excluding assets still
+// referenced by a current marker.
+func staleModelCacheBytes(deviceTag string) int64 {
+	deviceTag = strings.TrimSpace(deviceTag)
+	if deviceTag == "" {
+		return 0
+	}
+	markers, err := readMarkers()
+	if err != nil {
+		return 0
+	}
+	runtimes := readRuntimeIndex()
+	currentBundle := map[string]bool{}
+	currentWeights := map[string]bool{}
+	currentRuntime := map[string]bool{}
+	var stale []map[string]any
+	for _, marker := range markers {
+		if markerIsStale(marker, deviceTag) {
+			stale = append(stale, marker)
+			continue
+		}
+		key := stringValue(marker["cache_key"])
+		if key != "" {
+			currentBundle[key] = true
+		}
+		if weightsKey := markerWeightsKey(marker, key, stringValue(marker["bundle_root"])); weightsKey != "" {
+			currentWeights[weightsKey] = true
+		}
+		if runtimeID := markerRuntimeID(marker, runtimes); runtimeID != "" {
+			currentRuntime[runtimeID] = true
+		}
+	}
+	seenBundle := map[string]bool{}
+	seenWeights := map[string]bool{}
+	seenRuntime := map[string]bool{}
+	var total int64
+	for _, marker := range stale {
+		key := stringValue(marker["cache_key"])
+		if key != "" && !currentBundle[key] && !seenBundle[key] {
+			seenBundle[key] = true
+			total += dirSize(filepath.Join(paths.Bundles(), filepath.FromSlash(key)))
+		}
+		weightsKey := markerWeightsKey(marker, key, stringValue(marker["bundle_root"]))
+		if weightsKey != "" && !currentWeights[weightsKey] && !seenWeights[weightsKey] {
+			seenWeights[weightsKey] = true
+			total += dirSize(filepath.Join(paths.Models(), filepath.FromSlash(weightsKey)))
+		}
+		runtimeID := markerRuntimeID(marker, runtimes)
+		if runtimeID != "" && !currentRuntime[runtimeID] && !seenRuntime[runtimeID] {
+			seenRuntime[runtimeID] = true
+			total += runtimeSize(runtimeID)
+		}
+	}
+	return total
+}
+
+// markerIsStale reports whether a marker is outside the current device view or
+// is an unidentifiable legacy entry.
+func markerIsStale(marker map[string]any, deviceTag string) bool {
+	tag := strings.TrimSpace(stringValue(marker["device_tag"]))
+	if tag != "" && tag != deviceTag {
+		return true
+	}
+	return strings.TrimSpace(stringValue(marker["model_name"])) == "" &&
+		strings.TrimSpace(stringValue(marker["model_id"])) == "" &&
+		len(modelAliases(marker)) == 0
+}
+
+// CleanStaleModelCache removes cached entries for another device or
+// unidentifiable legacy markers. Assets shared with a current marker are kept.
+func CleanStaleModelCache(deviceTag string) (int64, error) {
+	deviceTag = strings.TrimSpace(deviceTag)
+	if deviceTag == "" {
+		return 0, nil
+	}
+	markers, err := readMarkers()
+	if err != nil {
+		return 0, err
+	}
+	currentRefs := map[string]bool{}
+	var stale []map[string]any
+	for _, marker := range markers {
+		ref := stringValue(marker["ref"])
+		if ref == "" {
+			ref = stringValue(marker["cache_key"])
+		}
+		if markerIsStale(marker, deviceTag) {
+			stale = append(stale, marker)
+			continue
+		}
+		if ref != "" {
+			currentRefs[ref] = true
+		}
+	}
+	var freed int64
+	refs := map[string]bool{}
+	for _, marker := range stale {
+		ref := stringValue(marker["ref"])
+		if ref == "" {
+			ref = stringValue(marker["cache_key"])
+		}
+		if ref == "" {
+			continue
+		}
+		if currentRefs[ref] {
+			// The ref is still current; only the stale device marker is removed.
+			key := stringValue(marker["cache_key"])
+			if key != "" {
+				_ = os.Remove(filepath.Join(paths.Bundles(), filepath.FromSlash(key), flashhub.MarkerName))
+			}
+			continue
+		}
+		if refs[ref] {
+			continue
+		}
+		refs[ref] = true
+		res, err := RemoveCachedRef(ref)
+		if err != nil {
+			if errors.Is(err, ErrNotCached) {
+				continue
+			}
+			return freed, err
+		}
+		freed += res.FreedBytes
+	}
+	return freed, nil
 }
 
 func readMarkers() ([]map[string]any, error) {

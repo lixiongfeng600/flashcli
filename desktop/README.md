@@ -20,14 +20,17 @@ Native desktop client for `flashserver`, built with Rust + [egui/eframe](https:/
     installer URL downloaded and executed (exe/msi on Windows, dmg/pkg on macOS;
     a plain page opens in the browser). Only after the application install
     succeeds does the daemon prepare the models; 跳过 prepares them without
-    installing the app. Progress (phase, percent, MiB/GiB, speed) streams into the
+    installing the app. Applications have no start/stop or running state:
+    安装 / 应用配置 / 卸载 are the only lifecycle actions, and 应用配置 only
+    writes the gateway connection and runs the selected setup scripts. Progress
+    (phase, percent, MiB/GiB, speed) streams into the
     detail pane and 查看完整日志 opens the full install log; per-model serve logs
     are under 模型 → 更多 → 查看日志 and the daemon journal is on the 日志 page.
   - Local: bundle/runtime/weight readiness, serve capability (run-only bundles are marked "仅 run"), separate bundle/runtime/weight sizes, total size, disk preload and scheduler resident state (starting/ready/busy/stopping) with active requests, async preload (bundle/runtime/weights) progress, row actions (使用 / 更多 → 详情 / 查看日志 / 重新同步 / 卸载), and multi-select cache cleanup (all cleanable rows selected by default; resident models are skipped). 卸载 can wait up to 30 s for active requests or force-stop immediately. "加载" prepares a model to the ready state; serving and the resident lifecycle belong to the flashserver scheduler, started on demand by gateway requests. Serve models offer one OpenAI-compatible request test inside the 使用 dialog. The 使用 dialog shows the model's gateway endpoint, the real OpenAI-compatible curl example, and the request test; API docs and the local console are in Settings → 关于.
-  - FlashHub: nothing is listed until you search or pick a category. Rows show the bundle repository, publisher/platform, category, version/version-count, downloads and last update (hardware tags on hover), with equally sized 复制 (full model id), 预加载 (red 卸载 once cached, matching the Local tab) and 详情 (on-demand latest version, estimated size, file count, downloads, hardware). A search with no matches shows "no results" (not a request failure). The Local tab shows "仅 run" and hides the start action for bundles without a serve entry.
+  - FlashHub: nothing is listed until you search or pick a category. Rows show the model id, category, version/version-count, downloads and last update (hardware tags on hover), with equally sized 复制 (full model id), 预加载 (red 卸载 once cached, matching the Local tab) and 详情 (on-demand latest version, estimated size, file count, downloads, hardware). A model can be published by several repositories and organizations, so the list does not show one repository or publisher. A search with no matches shows "no results" (not a request failure). The Local tab shows "仅 run" and hides the start action for bundles without a serve entry.
 - Logs: server `journalctl` tail or a specific started model's serve log (返回服务日志 switches back), "清空" for server logs, and "另存为…" saves the full log via a native file dialog.
 - Settings: start/stop the daemon without elevation; enable/disable auto-start (UAC) through `flashserver-setup`; enable domestic mirrors (pip/HuggingFace/GitHub) for new downloads; clean the shared cache (download cache, base Python, uv) with per-item sizing; scheduler idle stop; dark/light theme (the saved choice is applied at startup regardless of the Windows app theme); API docs and the local console under 关于; quit. Model bundles/weights/runtimes are cleaned from the Models page (multi-select), not from Settings.
-- API URL: reads `%LOCALAPPDATA%\flashcli-desktop\api-url.txt` (written by setup when the default port 8790 is reserved) and falls back to `http://127.0.0.1:8790`. The settings page shows the selected address.
+- API URL: reads `api-url.txt` from the per-user state directory (Windows `%LOCALAPPDATA%\flashcli-desktop`, Linux `~/.config/flashcli-desktop`; written by setup when the default port 8790 is reserved) and falls back to `http://127.0.0.1:8790`. The settings page shows the selected address.
 - Copy actions (Serve address, usage example) show a result toast; the usage example is also selectable.
 - Destructive actions (stop service, disable auto-start, unload model, quit) require confirmation.
 - Live data: WebSocket `/api/v1/ws` streams system, model, storage, mirror and job state; HTTP is used for commands and on-demand queries only (no polling).
@@ -49,12 +52,58 @@ cargo build --release
 
 `build.rs` embeds `build/icon.ico` (generated from `ui/icon.png`) into the executable; the window icon is loaded from the same PNG.
 
+## Build (Ubuntu / Linux)
+
+Requirements: Rust stable (1.81+), a C toolchain, and the eframe/rfd system
+libraries. On Ubuntu 24.04:
+
+```bash
+sudo apt-get install build-essential pkg-config libssl-dev libgtk-3-dev \
+  libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
+  libxi-dev libxinerama-dev libgl1-mesa-dev libfontconfig1-dev
+cd desktop
+cargo build --release
+# desktop/target/release/flashcli-desktop
+cargo test            # pure helper tests, no service/GPU required
+```
+
+Or build the `.deb` package (desktop client + shared runtime payload):
+
+```bash
+bash scripts/build_linux_package.sh --all
+# dist/linux/flashcli-desktop-linux-amd64.deb
+# dist/linux/flashserver-embed-linux-amd64.tar.gz
+```
+
+The UI `.deb` already contains the shared runtime payload and its `postinst`
+runs the bundled `/usr/lib/flashserver/flashserver-setup`, so installing it is
+sufficient. The `.deb` puts the binary in `/usr/bin`, the icon in the hicolor
+theme and the launcher in `/usr/share/applications`, so it appears in the
+desktop application menu:
+
+```bash
+sudo apt install ./dist/linux/flashcli-desktop-linux-amd64.deb
+```
+
+The embed tarball is the third-party integration package; see
+[docs/release_assets.md](../docs/release_assets.md).
+
+The Linux build is a native client: it has no WSL settings and drives the
+`flashserver` systemd unit directly (`systemctl start|stop flashserver`,
+`systemctl enable|disable flashserver`), using `pkexec` for the privileged
+actions and updating `/etc/flashserver/autostart` the same way
+`flashserver-setup` does. Package installers handed out by apps are supported
+for Linux too: `.AppImage` is downloaded and executed, `.deb`/`.rpm` are
+installed through `pkexec`; `.exe`/`.msi` remain Windows-only and `.dmg`/`.pkg`
+macOS-only.
+
 ## Run / package
 
 - The Windows installer is produced by `scripts/build_windows_package.ps1` (client + Go assets + Inno Setup) and copies the binary to `{app}\flashcli-desktop.exe`, then opens it after installation.
-- The client looks for `flashserver-setup.exe` in `payload\flashserver-setup.exe`, `..\payload\flashserver-setup.exe` or next to itself; `FLASHSERVER_SETUP_BIN` overrides the path.
-- Service start/stop chooses the distro from `%LOCALAPPDATA%\FlashServer\distro.txt` (`flashserver_ubuntu`, or legacy `Ubuntu`) and runs `wsl.exe -d <distro> -u root systemctl ...`. Starting boots WSL, waits for systemd, retries the unit, and verifies `/health`. Auto-start changes call `flashserver-setup --enable-autostart/--disable-autostart` (UAC) and never start/stop the service. Long operations use a modal progress overlay plus a result toast; the elevated console is hidden.
-- Settings live in `%LOCALAPPDATA%\FlashServer\settings.json` (theme, `wsl_ports`, `stop_wsl`); a UTF-8 BOM is tolerated.
+- Install the Linux UI `.deb` (it brings the shared runtime) or run the built binary directly and add `desktop/linux/flashcli-desktop.desktop` to your launcher.
+- The Windows client looks for `flashserver-setup.exe` in `payload\flashserver-setup.exe`, `..\payload\flashserver-setup.exe` or next to itself; `FLASHSERVER_SETUP_BIN` overrides the path.
+- Service control is platform-specific. Windows chooses the distro from `%LOCALAPPDATA%\flashcli-desktop\distro.txt` (`flashserver_ubuntu`, or legacy `Ubuntu`) and runs `wsl.exe -d <distro> -u root systemctl ...`; starting boots WSL, waits for systemd, retries the unit, and verifies `/health`. Auto-start changes call `flashserver-setup --enable-autostart/--disable-autostart` (UAC) and never start/stop the service. Linux calls `systemctl` on the installed unit (through `pkexec` when not root) and verifies `/health`. Long operations use a modal progress overlay plus a result toast; the elevated console is hidden.
+- Settings live in `%LOCALAPPDATA%\flashcli-desktop\settings.json` on Windows and `~/.config/flashcli-desktop/settings.json` on Linux (theme; Windows also stores `wsl_ports`/`stop_wsl`); a UTF-8 BOM is tolerated.
 
 ## Keyboard
 
@@ -62,4 +111,7 @@ cargo build --release
 
 ## Cross-platform status
 
-The UI, WebSocket client and HTTP client are platform independent. Service control is implemented for Windows/WSL first; Linux uses `systemctl` best-effort, macOS has no flashserver backend yet. Build on each OS with the platform Rust target.
+The UI, WebSocket client and HTTP client are platform independent. Windows and
+Linux (Ubuntu, native systemd) are supported: the Linux build hides all WSL
+elements and has no WSL dependency. macOS has no flashserver backend yet. Build
+on each OS with the platform Rust target.

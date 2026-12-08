@@ -3,13 +3,17 @@ package flashhub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aodianyun/flashcli/go/internal/errs"
 )
 
 // DefaultWebAPIBase is the public FlashHub web API (catalog, tags, versions).
@@ -190,7 +194,9 @@ func (c *Client) listModelsOnce(ctx context.Context, deviceID, search string, ta
 }
 
 // GetModel resolves one model_name to a concrete public repository/version.
-func (c *Client) GetModel(ctx context.Context, namespace, model, version, repo string) (Repository, error) {
+// deviceID is optional; when set, FlashHub selects the candidate bundle whose
+// GPU/runtime matches that device.
+func (c *Client) GetModel(ctx context.Context, namespace, model, version, repo, deviceID string) (Repository, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	base := WebAPIBase() + "/models/" + url.PathEscape(strings.Trim(namespace, "/")) + "/" + url.PathEscape(strings.Trim(model, "/"))
@@ -205,6 +211,9 @@ func (c *Client) GetModel(ctx context.Context, namespace, model, version, repo s
 	if repo = strings.TrimSpace(repo); repo != "" {
 		q.Set("repo", repo)
 	}
+	if deviceID = strings.TrimSpace(deviceID); deviceID != "" {
+		q.Set("device_id", deviceID)
+	}
 	u.RawQuery = q.Encode()
 
 	var out Repository
@@ -215,20 +224,46 @@ func (c *Client) GetModel(ctx context.Context, namespace, model, version, repo s
 	return out, nil
 }
 
+// DeviceReport is the PUT /devices/{device_id} payload. Hardware fields are
+// optional; FlashHub only accepts them as a pair (vendor + model).
+type DeviceReport struct {
+	GPUModel       string
+	DeviceName     string
+	CLIVersion     string
+	HardwareVendor string
+	HardwareModel  string
+	HardwareSerial string
+}
+
 // PutDevice reports this host to FlashHub. It is idempotent.
-func (c *Client) PutDevice(ctx context.Context, deviceID, gpuModel, deviceName, cliVersion string) error {
+func (c *Client) PutDevice(ctx context.Context, deviceID string, report DeviceReport) error {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	body, err := json.Marshal(map[string]string{
-		"gpu_model":   strings.TrimSpace(gpuModel),
-		"device_name": strings.TrimSpace(deviceName),
-		"cli_version": strings.TrimSpace(cliVersion),
-	})
+	body := map[string]any{}
+	if v := strings.TrimSpace(report.GPUModel); v != "" {
+		body["gpu_model"] = v
+	}
+	if v := strings.TrimSpace(report.DeviceName); v != "" {
+		body["device_name"] = v
+	}
+	if v := strings.TrimSpace(report.CLIVersion); v != "" {
+		body["cli_version"] = v
+	}
+	vendor := strings.TrimSpace(report.HardwareVendor)
+	model := strings.TrimSpace(report.HardwareModel)
+	if vendor != "" && model != "" {
+		hardware := map[string]string{"vendor": vendor, "model": model}
+		if serial := strings.TrimSpace(report.HardwareSerial); serial != "" {
+			hardware["serial"] = serial
+		}
+		body["hardware"] = hardware
+	}
+	blob, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
 	rawURL := WebAPIBase() + "/devices/" + url.PathEscape(strings.TrimSpace(deviceID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, rawURL, strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, rawURL, strings.NewReader(string(blob)))
 	if err != nil {
 		return err
 	}
@@ -242,11 +277,15 @@ func (c *Client) PutDevice(ctx context.Context, deviceID, gpuModel, deviceName, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return errs.Wrap("FlashHub request", redactedError{msg: redactDeviceID(err.Error()), err: err})
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("FlashHub %s: HTTP %d", rawURL, resp.StatusCode)
+		msg := fmt.Sprintf("FlashHub %s: HTTP %d", redactDeviceID(rawURL), resp.StatusCode)
+		if hint := errs.HTTPHint(resp.StatusCode); hint != "" {
+			msg += ": " + hint
+		}
+		return errors.New(msg)
 	}
 	var env catalogEnvelope
 	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
@@ -272,11 +311,15 @@ func (c *Client) catalogGet(ctx context.Context, rawURL string, out any) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return errs.Wrap("FlashHub request", redactedError{msg: redactDeviceID(err.Error()), err: err})
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("FlashHub %s: HTTP %d", rawURL, resp.StatusCode)
+		msg := fmt.Sprintf("FlashHub %s: HTTP %d", redactDeviceID(rawURL), resp.StatusCode)
+		if hint := errs.HTTPHint(resp.StatusCode); hint != "" {
+			msg += ": " + hint
+		}
+		return errors.New(msg)
 	}
 	var env catalogEnvelope
 	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
@@ -288,7 +331,32 @@ func (c *Client) catalogGet(ctx context.Context, rawURL string, out any) error {
 	if len(env.Data) == 0 {
 		return nil
 	}
-	return json.Unmarshal(env.Data, out)
+	if err := json.Unmarshal(env.Data, out); err != nil {
+		return fmt.Errorf("FlashHub response decode: %w", err)
+	}
+	return nil
+}
+
+// redactedError replaces an error message while preserving its chain.
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e redactedError) Error() string { return e.msg }
+func (e redactedError) Unwrap() error { return e.err }
+
+var (
+	deviceQueryRe = regexp.MustCompile(`device_id=[^&\s"']+`)
+	devicePathRe  = regexp.MustCompile(`/devices/[^/\s"'?]+`)
+)
+
+// redactDeviceID removes the internal device id from an outbound URL or an
+// error string before it appears in a client-facing error or log. The id is
+// sent to FlashHub but must never reach an external surface.
+func redactDeviceID(raw string) string {
+	raw = deviceQueryRe.ReplaceAllString(raw, "device_id=redacted")
+	return devicePathRe.ReplaceAllString(raw, "/devices/redacted")
 }
 
 func normalizeRepo(r *Repository) {

@@ -27,6 +27,11 @@ release gating is in
    message over a large flow that hides which assertion failed.
 6. **Isolated state.** Every test gets its own home/temp directory and ports.
    Tests must not depend on a previous test or on the developer's `~/.flashcli`.
+7. **Bounded and auditable.** Every profile step has a hard timeout, a heartbeat,
+   and, for release steps, an expected duration and declared outputs. A stalled
+   mirror or subprocess is a timed failure with a remediation message, never an
+   invisible wait. Release steps are resumable only for the same commit/tree and
+   only when their declared outputs still exist.
 
 ## 2. Layout and ownership
 
@@ -50,10 +55,9 @@ tests/
 | `e2e/gateway` | real daemon + scheduler + ServeEngine child | live external services |
 | `e2e/bundle` | real bundle venv and inference | GPU unless the file is in `e2e/scheduler` |
 | `e2e/scheduler` | real GPU, real VRAM, real child crash | fake GPU accounting |
-| `e2e/flashhub` | live FlashHub, PyPI, ModelScope, HuggingFace | offline-only assertions |
+| `e2e/flashhub` | live FlashHub, PyPI | offline-only assertions |
 | `e2e/desktop` | real Windows window + UI Automation | HTML console/mock API |
 | `release` | real release builds, installers, install scripts | ordinary feature assertions |
-| `release-windows` | real desktop release build + Inno Setup compile | mocked installers or pre-baked artifacts |
 
 Go tests stay in the package they cover. Use `//go:build live`,
 `//go:build bench`, or `//go:build github` for opt-in external tests; never an
@@ -75,10 +79,67 @@ environment-variable `t.Skip`.
 | Real GPU placement/eviction | `e2e/scheduler` | `scripts/test.sh scheduler` |
 | Live FlashHub/PyPI contract | `e2e/flashhub` | `scripts/test.sh flashhub` |
 | Desktop UI | `e2e/desktop` | `scripts/test.sh desktop` |
-| Release artifact/install | `release`, `release-windows` | `scripts/test.sh release` then `python scripts/test.py release-windows` |
+| Release artifact/install | `release` target `gate` | `scripts/test.sh release --target gate` |
+| Platform package | `release` target `linux`, `linux-arm64`, `windows` | `scripts/test.sh release --target <target>` |
 
 If a test needs two tiers (for example “real daemon + fake GPU”), put it in the
 lowest tier that owns the environment and add a capability to the profile.
+
+The release workflow is one `release` profile with targets. Plain `release` is
+the most complete run for the current host: on Linux it runs the full gate plus
+the native package and, on an amd64 host, the cross arm64 package (`gate` +
+`linux` + `linux-arm64`; arm64 hosts omit `linux-arm64`); on Windows it runs the
+same Linux targets inside WSL, then the native `windows` package. `--target`
+narrows to exactly the named target(s) and runs the gate only when `gate` is
+included. `--gpu` makes the scheduler matrix mandatory and requires `gate` (on
+Windows it is forwarded to the WSL gate). See
+[release_verification_standard.md](release_verification_standard.md) §3 for the
+exact modules and evidence each target produces.
+
+### App install/prepare acceptance
+
+Any change to `internal/apps`, `host.Pull`, app management endpoints, or the
+desktop app flow must cover the real flow, not only a mocked `Prepare`:
+
+- fresh install → prepare → each model appears in `GET /api/v1/models` with
+  `bundle_cached` and `weights_cached` true; app state is `prepared`;
+- reinstall when app state says `prepared` but the bundle marker is truncated:
+  the `AlreadyReady` shortcut must fall through, `host.Pull` repairs the marker,
+  and the model becomes visible;
+- force reinstall re-runs pull (it must not trust the previous `prepared` flag);
+- cancel install → `canceled` (not `failed`), and a retry succeeds;
+- interrupted `configuring` returns to `prepared` with a retry hint;
+- a corrupted uv wheel cache recovers automatically (no manual cache clean);
+- a Windows-only app can be prepared on the Linux host;
+- uninstall keeps model caches unless `--purge-models` is set.
+
+### flashserver API flows
+
+Any new or changed flashserver endpoint, request field, or response field must
+also be driven through the real daemon over HTTP (not only a Go handler unit
+test). The acceptance tests live in `integration/server` and `integration/apps`;
+inference belongs in `e2e/gateway`. Cover each changed flow:
+
+- **Model disk:** preload → `GET /api/v1/models` → serve options → clean/unload.
+  Requests use `model`; the list row exposes normalized `model`
+  (`namespace/model:version`) plus the display-only `bundle_ref`; jobs, scheduler
+  rows, logs, and clean results use `model`; no `ref`/`refs`/`requested_model`
+  appears in an external payload. Cover versioned and versionless preload
+  (versionless = latest cached version, repaired if incomplete, else catalog latest), versioned clean
+  (one version) and versionless clean (all versions), and local-first behavior
+  when the catalog is unavailable. Seed two cached refs with the same
+  model+version and assert the list returns one row; reseed two versions and
+  assert two rows. `repo` is an advanced resolution hint, not a cache key; a
+  hint must not create a second row for the same model+version. A preload whose\n  manifest declares an impossible VRAM/RAM/GPU requirement must return 409 and\n  leave the bundle cache empty (the manifest is fetched alone for admission).
+- **App lifecycle:** install → status → run configuration (`setup.scripts`) →
+  uninstall (keep caches) → reinstall → configure. All state is read from
+  `/api/v1/apps*`; app models expose `model` only, and the setup script receives
+  the model id (never the internal bundle ref). Install/prepare job events are
+  user-facing: their message text and app log lines name the model id and never
+  the internal ref. Use a fake catalog where the model id differs from the
+  bundle ref, then assert no event message (or failure text) contains the ref.
+- **Inference:** a request by model id reaches the child and returns the model
+  id; a bundle ref is rejected; the gateway returns no bundle-ref header.
 
 ## 4. Writing a test
 
@@ -105,10 +166,25 @@ lowest tier that owns the environment and add a capability to the profile.
 - `modules`: named path globs (`gateway`, `scheduler`, `bundle`, ...)
 - `profiles`: environment requirements plus `include`/`modules` selection
 
+Profiles may also run commands or steps. Each command/step is an object with
+`name`, `run`, `timeout_s`, and `expected_s`; release steps additionally declare
+`outputs`. Identical `run` commands across merged targets are deduplicated, and
+the runner uses the declared limits for heartbeats, slow-step warnings, and the
+hard timeout.
+
 Add a capability to `tests/support/capabilities.py` when a new environment is
 needed (for example a new GPU vendor or external service). Then add it to every
 profile that runs the test. A missing capability fails preflight with a
 remediation message.
+
+Every capability probe is independently timed and bounded (`FLASHCLI_TEST_PROBE_TIMEOUT_S`,
+`FLASHCLI_TEST_INDEX_TIMEOUT_S`). `go` means **Go >= 1.24** (the version is
+parsed, not just `which go`), and `python_index` probes the configured
+`UV_DEFAULT_INDEX` / `UV_INDEX_URL` / `PIP_INDEX_URL` (also
+`~/.flashcli/mirror.env`; default PyPI) so a wrong or unresponsive mirror fails
+before the suite starts. `--check-env` prints the full preflight table with
+durations and exits without collecting tests; `--list-steps` prints the
+executable plan without requiring its environment.
 
 Do **not** add:
 
@@ -130,6 +206,8 @@ Instead:
 - [ ] It uses shared `support` paths/helpers and `tmp_path`.
 - [ ] New capability is in `support/capabilities.py` and relevant profiles.
 - [ ] New directory is added to a module in `tests/profiles.json`.
+- [ ] New release step declares `name`, `timeout_s`, `expected_s`, and the
+      `outputs` that prove it ran; an identical command is deduplicated.
 - [ ] The owning profile passes with `skipped == 0`.
 - [ ] The report `dist/test-reports/<profile>.json` shows the new tests.
 - [ ] The test is mentioned in the relevant spec/standard if it pins behavior.
@@ -155,7 +233,10 @@ Instead:
   claim is about placement, eviction, or OOM behavior. Unit tests may use a fake
   allocator for policy branches.
 - **Desktop** tests use the real window via Windows UI Automation; mocks are not
-  accepted for UI behavior. Every button in `desktop/src/main.rs` must be listed
+  accepted for UI behavior. They mutate the target daemon (preload/unload and
+  app install/config/uninstall), so `FLASHCLI_DESKTOP_API_URL` must point at a
+  disposable runtime, never the user's host installation. Every button in
+  `desktop/src/main.rs` must be listed
   in `tests/e2e/desktop/button_coverage.json` with a real check, a unit/backend
   test, or an explicit `not-reachable` reason. A state the acceptance host can
   produce is **not** a valid `not-reachable` reason: remove the dead branch or
@@ -174,19 +255,59 @@ Every profile writes:
 dist/test-reports/<profile>.xml   JUnit
 dist/test-reports/<profile>.json  profile, commit, requirements, counts, timings
 dist/test-reports/timings.jsonl   one line per run (all profiles, both outcomes)
+dist/test-state/release.json      successful release step records (resume state)
 ```
 
-Each report records `duration_s` and a `phases` array (`build`, `gofmt`,
-`pytest`, `go`, and every command). A failed run still writes its report and
-timing line, with `failed_phase`, so a slow broken phase is visible too.
+For `release`, `<profile>` is the report label: `release` for a default run or an
+explicit `--target gate`; `release-<targets>` for explicit target selections
+(for example `release-linux` or `release-linux-linux-arm64`).
 
-Every profile also declares `budget_s`. Exceeding the budget prints a `WARN`
-with the slowest phases; treat it as a review item and adjust the test instead of
-accepting a slow profile. Inspect recent runs with:
+Each report records `duration_s`, a `steps` array (name, status, exit,
+duration, declared outputs), and a `phases` array (`dev-bins`, `gofmt`,
+`pytest`, `go`, cargo, and every package/build step). A failed run still writes
+its report and timing line, with `failed_phase`, so a slow broken phase is
+visible too; a missing capability writes a preflight report with
+`failed_phase: "preflight"` and the timed probe table. `pytest` runs with
+`--durations=10`; the report also keeps the ten slowest pytest and Go tests, so a
+single slow test is attributable instead of being buried in a suite total.
+
+Every step declares `timeout_s` (hard kill) and, for release steps,
+`expected_s` (review budget) plus the artifacts in `outputs`. The runner prints
+a heartbeat every `FLASHCLI_TEST_HEARTBEAT_S` seconds (default 20), so a step
+waiting on a broken mirror is visibly stuck; when the timeout fires the whole
+process tree is killed and the step fails with 124. Exceeding `expected_s`
+prints a `WARN` without failing. Every profile also declares `budget_s`;
+exceeding it prints a `WARN` with the slowest phases. Treat both as review items
+and adjust the test instead of accepting a slow profile. Inspect recent runs:
 
 ```bash
 python scripts/test.py --timings
 ```
+
+### Resumable release steps
+
+`release` is step-based. Each successful step is recorded in
+`dist/test-state/release.json` with its commit + working-tree fingerprint,
+resolved command, relevant `FLASHCLI_*` environment, platform, and declared
+outputs. On a rerun:
+
+- a step is **skipped** only when the fingerprint matches exactly and every
+  declared output still exists;
+- a failed or interrupted step is never recorded (its record is deleted before
+  execution), so it always reruns;
+- changing the commit, any working-tree file, the command, a declared output, or
+  a relevant environment value invalidates reuse (the tree fingerprint is
+  global, so a code change conservatively reruns the recorded steps);
+- `--fresh` executes every step again even on the same tree (use it after
+  changing a global toolchain or cache); `--resume` enables the same behavior
+  for non-release profiles;
+- `--list-steps` prints the step names, timeouts, expected budgets, and outputs.
+
+This is why a late package failure does not force a full gate rerun: if the
+gate steps passed on this exact tree, the rerun starts at the failed package
+step. Evidence is still re-validated by the packaging scripts and by
+`release_go.sh`; resumption only skips work whose artifact is present and whose
+inputs are unchanged.
 
 **Development loop:** run only the smallest profile that owns the change, then
 the module gate, and run the full `release` profile only before publishing:
@@ -196,12 +317,24 @@ bash scripts/test.sh dev --module models   # or the owning module
 bash scripts/test.sh gateway               # module gate
 bash scripts/test.sh scheduler
 bash scripts/test.sh pr                    # integration gate, before merge
-bash scripts/test.sh release               # release gate only before publishing
+bash scripts/test.sh release --check-env   # probe the release environment only
+bash scripts/test.sh release --list-steps  # print the executable release plan
+bash scripts/test.sh release               # full host release: gate + host packages
+bash scripts/test.sh release --target gate # gate only
+bash scripts/test.sh release --gpu         # gate + packages, GPU matrix required
+bash scripts/test.sh release --target linux
+bash scripts/test.sh release --target windows
+bash scripts/test.sh release --fresh       # rerun every step; ignore saved results
 ```
 
 Do not rerun `release` after every edit. Use `--timings` to compare a change
 against previous runs; if a simple change makes a profile much slower, find the
 regressed phase before merging.
+
+On Windows, profiles that require Linux are automatically delegated to the
+disposable `flashserver_test_ubuntu24` WSL distro (see
+[development_verification_standard.md](development_verification_standard.md) →
+Windows development execution). `desktop` and `bench` stay native.
 
 `pytest` with no arguments runs `tests/unit` only. `pytest tests/<path>` is fine
 for a single file during development, but it does not replace the profile gate.

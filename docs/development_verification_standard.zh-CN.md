@@ -35,6 +35,7 @@ skip；不在 profile 中的测试**不收集**。
 | `flashcli-bundle` 可编辑安装 | `pip install -e "./flashcli-bundle[infer,test]"`。 |
 | Rust MSVC（仅桌面端） | 在 `desktop/` 执行 `cargo test`。 |
 | Linux 或 WSL | 集成和端到端测试运行真实 Linux 二进制。 |
+| root / 管理员 shell | release 打包 target 会安装原生包做强制 smoke；Windows release 使用管理员 shell，WSL 默认以 root 运行（`FLASHCLI_WSL_USER` 可覆盖）。 |
 | NVIDIA GPU（scheduler profile） | `nvidia-smi` 必须能看到设备。 |
 | 网络（flashhub/release） | FlashHub、ModelScope、HuggingFace、PyPI。 |
 
@@ -89,19 +90,17 @@ Go 测试保留在对应 package 下（`go/internal/*`）。聚焦 profile 使�
 
 | Profile | 选择 | 要求 | 用途 |
 |---|---|---|---|
-| `dev` | `unit/**`、`contract/**` | Go、C 编译器、test extras | 每次修改 |
-| `pr` | unit、contract、integration | Linux、dev 二进制 | PR / 合并 `dev` 前 |
+| `dev` | `unit/**`、`contract/**` | Linux/WSL、Go、C 编译器、test extras | 每次修改 |
+| `pr` | unit、contract、integration | Linux、Python 3.12、dev 二进制 | PR / 合并 `dev` 前 |
 | `gateway` | gateway 模块 | Linux、dev 二进制 | 网关/API 改动 |
-| `scheduler` | scheduler 模块 + 真实 GPU 脚本 | GPU、dev 二进制 | 调度/网关放置改动 |
-| `heavy` | unit、contract、integration、gateway、bundle | Linux、test extras | 合并 `main` / RC 前 |
-| `flashhub` | live FlashHub、PyPI、ModelScope、HuggingFace | 网络 | nightly / 发布前 |
+| `scheduler` | scheduler 模块 + 真实 GPU 脚本 | GPU、网络、宿主 ABI、dev 二进制 | 调度/网关放置改动 |
+| `heavy` | unit、contract、integration、gateway、bundle | Linux、Python 3.12、PyPI 索引、test extras | 合并 `main` / RC 前 |
+| `flashhub` | live FlashHub、PyPI | 网络、PyPI 索引 | nightly / 发布前 |
 | `github` | uv GitHub release fallback | GitHub 可达 | GitHub fallback 改动 |
 | `runtime` | runtime 矩阵 | root、C 编译器 | 安装/runtime 改动 |
 | `flashrt` | FlashRT ABI echo | FlashRT 头文件 | native ABI 改动 |
-| `desktop` | 真实 Windows UI Automation，拆分为 preload/unload、UI、scheduler 流程（每流程超时） | Windows、已构建 exe、GPU、三个已缓存 serve 模型 | 桌面端改动 |
-| `release-windows` | 真实桌面 release 构建 + Inno Setup 安装包 | Windows、cargo、Inno Setup 6 | Windows 打包门禁 |
-| `release` | unit、contract、integration、gateway、bundle、flashhub、release；检测到 GPU 时自动加入调度矩阵 | 网络 + Linux；GPU 可选 | 发布门禁 |
-| `release-gpu` | `release` 且**强制要求** GPU 调度矩阵 | GPU | GPU 机器上的发布门禁；无 GPU 直接失败 |
+| `desktop` | 真实 Windows UI Automation，拆分为 preload/unload、UI、scheduler 流程（每流程超时） | Windows、已构建 exe、桌面 API + 三个已缓存 model id、GPU | 桌面端改动 |
+| `release` | 单一 profile + target：`gate`（unit、contract、integration、gateway、bundle、flashhub、release、桌面 `cargo test`，检测到 GPU 时自动加入调度矩阵）；`linux` / `linux-arm64` / `windows`（平台打包）。直接运行 `release` 会跑门禁 + 当前宿主的全部适用打包 target；`--target` 收窄运行范围 | 按 target 决定 | 发布门禁与平台打包 |
 | `bench` | benchmark 辅助 | — | 手动性能工作 |
 | `coverage` | 所有 Go 包 | Go | 高风险改动前的覆盖率审查 |
 
@@ -117,14 +116,65 @@ bash scripts/test.sh flashhub
 bash scripts/test.sh github
 bash scripts/test.sh runtime
 bash scripts/test.sh desktop
-bash scripts/test.sh release
+bash scripts/test.sh release                       # Linux amd64：gate + linux + linux-arm64
+bash scripts/test.sh release --check-env           # 只探测发布环境
+bash scripts/test.sh release --list-steps          # 打印可执行发布计划
+bash scripts/test.sh release --target gate         # 只跑门禁
+bash scripts/test.sh release --gpu                 # 选中 target 必须包含 gate
+bash scripts/test.sh release --target linux
+bash scripts/test.sh release --target linux-arm64
+python scripts/test.py release                     # Windows：WSL 跑 Linux target + 本机 windows
+python scripts/test.py release --target windows    # Windows：只跑本机打包
 bash scripts/test.sh coverage
 bash scripts/test.sh gateway scheduler
 bash scripts/test.sh pr --module gateway
 ```
 
+`release` 是一个 profile，不是一组 profile。直接运行 `release` 是**当前宿主上最完整的
+运行**：
+
+- `release`（Linux amd64）：`gate` + `linux` + `linux-arm64`。先跑完整宿主门禁
+  （检测到 GPU 时自动运行调度矩阵），再构建原生 amd64 包和交叉 arm64 包。
+- `release`（Linux arm64）：`gate` + `linux`；原生 `linux` target 已构建 arm64，
+  因此省略交叉 `linux-arm64` target。
+- `release`（Windows）：先在 WSL 中运行 Linux 的 `gate` + `linux` + `linux-arm64`，
+  再在本机运行 `windows` 打包。Windows 发布机必须有可用的 WSL。`FLASHCLI_WSL_DISTRO`
+  可指定发行版；否则运行器在 `D:\WSL` 下创建/复用一次性
+  `flashserver_test_ubuntu24`（见“Windows 开发执行”）。缺少 WSL 是硬失败，不会
+  静默跳过 Linux。Linux **安装包**构建仍要求 Ubuntu 22.04 构建机/发行版。
+- `release --target gate`：只跑门禁。
+- `release --target linux` / `--target linux-arm64`：只构建对应 Linux 安装包。除非同时
+  选中 `gate`，打包 target **不包含**门禁。
+- `release --target linux,linux-arm64`：两个 Linux 包，不含门禁。
+- `release --target gate,linux`：门禁 + Linux amd64 包。
+
+`--target` 会整体覆盖默认选择，可重复或逗号分隔。Linux 上，target 没有 `platform`
+限制、或 `platform` 为 `linux` 时即为宿主适用；Windows 上 Linux target 通过 WSL
+适用，runner 会拆成 WSL 子进程 + 本机 Windows target。默认选择全部宿主适用的 target。
+
+`release --gpu` 把 GPU 调度矩阵变为**硬要求**，无 GPU 直接失败；且只有选中 target 包含
+`gate` 时才有效。Linux 和 Windows 的直接 `release` 都包含 `gate`（Windows 会把
+`--gpu` 转发给 WSL 门禁），所以两边 `release --gpu` 都可用。若只想强制矩阵而不打包，
+用 `release --target gate --gpu`。
+
+`scheduler` / `release --gpu` 矩阵会加载公共 bundle；GPU 宿主需提供它们要求的
+glibc/libstdc++ 版本（例如 Ubuntu 24.04 或 NVIDIA PyTorch 容器）。构建 Ubuntu
+22.04 安装包不受影响。
+
 `gateway scheduler` 取两个 profile 的并集。`--module` 与当前 profile 取交集，因此
 `pr --module gateway` 只运行既属于 `pr` 又属于 gateway 的路径。
+
+### Windows 开发执行
+
+Windows 上，所有要求 Linux 的 profile（`dev`、`pr`、`gateway`、`scheduler`、
+`heavy`、`flashhub`、`runtime`、`flashrt`、`github`、`coverage`）都会交给 release
+使用的同一个一次性测试发行版（`flashserver_test_ubuntu24`，见 §7）。`desktop`
+（Windows UI Automation）和 `bench` 保持原生运行。`--list`/`--list-steps` 只查看计划，
+不创建发行版。`FLASHCLI_TEST_WSL_DISABLE=1` 可强制原生执行用于调试；通常会因
+`linux` 能力检查失败。runner 会把 PyPI/代理/HuggingFace 和测试超时变量转发进 WSL；
+路径类变量（`FLASHCLI_ACCEPTANCE_HOME`、`FLASHCLI_TEST_PY312`、
+`FLASHRT_INCLUDE_DIRS`）必须已经是 WSL 路径。发行版内的
+`~/.flashcli/mirror.env` 同样生效。
 
 `scripts/verify_e2e.sh` 是兼容包装：
 
@@ -132,7 +182,8 @@ bash scripts/test.sh pr --module gateway
 |---|---|
 | `verify_e2e.sh` | `pr` |
 | `verify_e2e.sh --heavy` | `heavy` |
-| `verify_e2e.sh --heavy --network` | `release` |
+| `verify_e2e.sh --heavy --network` | `release`（完整宿主） |
+| `verify_e2e.sh --heavy --network --gpu` | `release --gpu` |
 | `verify_e2e.sh --network` | `pr flashhub` |
 
 ## 5. 零 skip 契约
@@ -175,18 +226,37 @@ heavy/network 标志，以及 `dist/e2e-pass.json` 中的 `strict=true` 与 `ski
 
 ## 7. 过期二进制与环境规则
 
-- 使用 `dev_bins` 的 profile 会拒绝比 `go/` 源码旧的二进制。使用 `--no-build` 时，
-  `scripts/test.py` 直接失败，而不是静默测试旧代码。
+- 使用 `dev_bins` 的 profile 要么自行构建（`dev-bins` 步骤），要么在复用
+  （`--no-build` 或本身不构建的 target）时拒绝比 `go/` 源码旧的二进制。runner 在收集
+  前检查并给出重建命令；单文件 pytest 运行时 fixture 会重复该检查。
 - 显式设置 `FLASHCLI_GO_BIN` / `FLASHSERVER_BIN` 时视为调用方信任该二进制，跳过
   新鲜度检查。
 - `PYTHON_BIN=/path/to/python` 指定 runner 的解释器。
 - `FLASHCLI_ACCEPTANCE_HOME` 复用 venv/uv 缓存（默认 `/tmp/flashcli-acceptance`）。
+- `FLASHCLI_TEST_PROBE_TIMEOUT_S`、`FLASHCLI_TEST_INDEX_TIMEOUT_S`、
+  `FLASHCLI_TEST_SLOW_PROBE_S`、`FLASHCLI_TEST_HEARTBEAT_S` 调整 preflight 与步骤
+  可见性。`python_index` 探测实际使用的 PyPI 索引，镜像配错会在 preflight 失败，
+  而不是卡住套件。
+- `release --check-env` 探测选中环境后退出；直接 `release` 也会在任何构建前 preflight。
+  `release --list-steps` 打印步骤计划与预算，且不要求环境就绪。
+- `release` 在相同 commit/工作树/命令/产物上复用成功步骤；`--fresh` 强制全部重跑，
+  `--resume` 让其他 profile 也启用同样行为。
+- Windows 上 release Linux target 使用专用 `flashserver_test_ubuntu24`（默认从已准备好的
+  `Ubuntu-24.04` 模板克隆一次；`FLASHCLI_TEST_WSL_SOURCE=rootfs` 使用干净镜像；
+  `FLASHCLI_WSL_DISTRO` 可覆盖）。其磁盘和缓存默认位于 `D:\WSL`（可用
+  `FLASHCLI_TEST_WSL_ROOT` 覆盖）。runner 拒绝宿主运行时发行版
+  `flashserver_ubuntu`；请使用一次性发行版，或设置 `FLASHCLI_ALLOW_HOST_WSL=1`
+  接受影响。Windows 安装器 smoke 使用 `flashserver_test_win_ubuntu24`，在已安装
+  flashcli-desktop/server 时拒绝运行；请使用一次性主机/VM，或设置
+  `FLASHCLI_ALLOW_HOST_INSTALL_SMOKE=1`。
 - 默认 `8795` 被占用（例如 Windows Hyper-V 排除端口段）时，用
   `FLASHCLI_SCHEDULER_PORT` 指定调度端口。
-- `release` 在 `nvidia-smi` 检测到 GPU 时自动运行真实 GPU 调度矩阵；没有 GPU
-  时打印提示并回退到非 GPU 门禁。`release-gpu` 把 GPU 矩阵作为硬要求，无 GPU 直接失败。
+- `release` 在 `nvidia-smi` 检测到 GPU 且选中的 target 包含 `gate` 时自动运行真实
+  GPU 调度矩阵；没有 GPU 时打印提示并回退到非 GPU 门禁。`release --gpu` 把 GPU 矩阵
+  作为硬要求，无 GPU 或选中 target 不含 `gate` 时直接失败。
 - Desktop profile：设置 `FLASHCLI_DESKTOP_API_URL`、`FLASHCLI_DESKTOP_MODELS`
-  （前两个用于调度/UI，第三个用于一次性卸载模型）。流程顺序为
+  为 `GET /api/v1/models` 返回的 model id（前两个用于调度/UI，第三个用于一次性卸载
+  模型；bundle ref 会被拒绝）。流程顺序为
   `preload -> unload -> models -> request -> app -> ui -> [hub] -> scheduler`；
   每个流程有独立 `FLASHCLI_DESKTOP_FLOW_TIMEOUT`（默认 240 秒），超时即失败，
   不会无限等待。只有 preload/unload 修改缓存；scheduler 流程带 `-NoUnload`。
@@ -198,7 +268,7 @@ heavy/network 标志，以及 `dist/e2e-pass.json` 中的 `strict=true` 与 `ski
 - [ ] API/CLI/daemon/缓存变更通过 `bash scripts/test.sh pr`。
 - [ ] 合并 `main` 或 RC 前通过 `bash scripts/test.sh heavy`。
 - [ ] 调度/网关变更运行 `gateway`；调度/放置变更运行 `scheduler`（GPU 机器上
-      可运行 `release-gpu`）。
+      可运行 `release --gpu`）。
 - [ ] 桌面端变更运行 `cargo test`；`desktop` profile（含默认多模型流程）需要
       GPU 和两个已缓存 serve 模型。
 - [ ] 契约文档和中文镜像已更新；删除的端点返回 404。

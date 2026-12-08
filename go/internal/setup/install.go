@@ -14,7 +14,11 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/aodianyun/flashcli/go/internal/controlfile"
+	"github.com/aodianyun/flashcli/go/internal/lockfile"
 	"github.com/aodianyun/flashcli/go/internal/mirror"
+	"github.com/aodianyun/flashcli/go/internal/paths"
+	"github.com/aodianyun/flashcli/go/internal/version"
 )
 
 // ErrRebootRequired reports that Windows must be restarted before WSL2 can be
@@ -24,8 +28,11 @@ var ErrRebootRequired = errors.New("restart required to finish enabling WSL2")
 
 // Options controls installation.
 type Options struct {
+	// Action is install (default), repair, or uninstall.
+	Action           string
 	Backend          string
 	DryRun           bool
+	CheckAssets      bool
 	BinDir           string
 	Prefix           string
 	Home             string
@@ -36,9 +43,7 @@ type Options struct {
 	ServiceName      string
 	ConfigPath       string
 	NoService        bool
-	ReleaseVersion   string
-	ReleaseBase      string
-	ReleaseAPI       string
+	Repair           bool
 	Uninstall        bool
 	PurgeModels      bool
 	RemoveCLI        bool
@@ -51,20 +56,62 @@ type Options struct {
 	EnableAutostart  bool
 	DisableAutostart bool
 	PathEnv          string
+	// Agent installs the local control plane (flashserver-agent) alongside the
+	// runtime. Linux registers a systemd unit; Windows installs are handled by
+	// the Windows package layer.
+	Agent                 bool
+	AgentServiceName      string
+	AgentListen           string
+	AgentControlFile      string
+	AgentControlFileMode  string
+	AgentControlFileGroup string
+	AgentAPIURL           string
+	// MinCompatible is forwarded to the Agent so hosts can negotiate a
+	// minimum runtime version.
+	MinCompatible string
+	// LockPath serializes mutations with the control Agent. NoLock is used
+	// when the Agent already holds the lock and invokes setup as a child.
+	LockPath string
+	NoLock   bool
 	// DeviceID is injected into the WSL service environment on Windows so the
 	// internal FlashHub identity survives WSL re-creation. Never persisted.
 	DeviceID string
+	// HardwareVendor/Model/Serial are the Windows host's raw DMI facts. They
+	// are injected into the WSL service environment because WSL's own DMI is
+	// virtual-machine data. Never exposed by the public API.
+	HardwareVendor string
+	HardwareModel  string
+	HardwareSerial string
 }
 
 // Run installs flashserver for the detected platform.
 func Run(ctx context.Context, env Env, opts Options, out io.Writer) error {
 	opts = normalizeOptions(env, opts)
-	opts = resolveDistro(ctx, env, opts)
+	// Reject an unsupported mode before writing the unit/task: the Agent would
+	// otherwise exit at startup after setup had already reported success.
+	if _, err := controlfile.ParseMode(opts.AgentControlFileMode); err != nil {
+		return err
+	}
 	if opts.DryRun {
+		// resolveDistro probes WSL and can boot the distro; --dry-run must not
+		// change (or wake) the host. The CLI prints the plan separately.
 		return nil
+	}
+	opts = resolveDistro(ctx, env, opts)
+	if !opts.NoLock && opts.LockPath != "" {
+		// A manual setup must not block forever behind a long Agent operation;
+		// report BUSY so the caller can retry.
+		lockCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		lock, err := lockfile.Acquire(lockCtx, opts.LockPath, 2*time.Hour)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("acquire runtime lock: %w", err)
+		}
+		defer lock.Release()
 	}
 	stopHeartbeat := startHeartbeat(out, 15*time.Second)
 	defer stopHeartbeat()
+	emitPhase(out, "preparing", 2, opts.Action)
 	if opts.Uninstall {
 		return uninstall(ctx, env, opts, out)
 	}
@@ -80,11 +127,11 @@ func Run(ctx context.Context, env Env, opts Options, out io.Writer) error {
 	if opts.StartService {
 		return startService(ctx, env, opts, out)
 	}
-	cleanup, err := ensureAssetBinaries(ctx, env, &opts, out)
-	if err != nil {
-		return err
+	if opts.Action == "install" {
+		if err := requireLocalAssets(env, opts); err != nil {
+			return err
+		}
 	}
-	defer cleanup()
 	backend := EffectiveBackend(env, opts.Backend)
 	switch backend {
 	case "native":
@@ -97,6 +144,9 @@ func Run(ctx context.Context, env Env, opts Options, out io.Writer) error {
 }
 
 func normalizeOptions(env Env, opts Options) Options {
+	if opts.Action == "" {
+		opts.Action = "install"
+	}
 	if opts.Backend == "" {
 		opts.Backend = "auto"
 	}
@@ -129,6 +179,31 @@ func normalizeOptions(env Env, opts Options) Options {
 	}
 	if opts.ConfigPath == "" {
 		opts.ConfigPath = "/etc/flashserver/config.json"
+	}
+	if opts.AgentServiceName == "" {
+		opts.AgentServiceName = "flashserver-agent"
+	}
+	if opts.AgentListen == "" {
+		opts.AgentListen = "127.0.0.1:0"
+	}
+	if opts.AgentControlFile == "" {
+		opts.AgentControlFile = "/run/flashcli/control.json"
+	}
+	if opts.AgentControlFileMode == "" {
+		opts.AgentControlFileMode = "0644"
+	}
+	if opts.MinCompatible == "" {
+		opts.MinCompatible = version.MinCompatible
+	}
+	if opts.LockPath == "" {
+		// On Windows opts.Home is a path inside WSL. Joining it here would
+		// create a drive-root directory on the host and would not match the
+		// Agent's lock under the Windows user home, so use the host state dir.
+		if env.OS == "windows" {
+			opts.LockPath = filepath.Join(paths.Home(), "runtime.lock")
+		} else {
+			opts.LockPath = filepath.Join(opts.Home, "runtime.lock")
+		}
 	}
 	return opts
 }
@@ -208,6 +283,12 @@ func (i installer) printf(format string, args ...any) {
 	fmt.Fprintf(i.out, format, args...)
 }
 
+// emitPhase writes one machine-readable progress line. The control Agent and
+// the UI installer read these instead of scraping human-friendly text.
+func emitPhase(out io.Writer, phase string, percent int, msg string) {
+	fmt.Fprintf(out, "PHASE %s %d %s\n", phase, percent, msg)
+}
+
 func (i installer) run(ctx context.Context, name string, args ...string) error {
 	if i.opts.DryRun {
 		i.printf("$ %s %s\n", name, strings.Join(args, " "))
@@ -272,9 +353,40 @@ func (i installer) copyBinary(name, dest string) error {
 	if i.opts.DryRun || filepath.Clean(src) == filepath.Clean(dest) {
 		return nil
 	}
+	if err := copyFile(src, dest); err != nil {
+		return fmt.Errorf("%s: %w", src, err)
+	}
+	return nil
+}
+
+// installSetupBinary copies the running setup executable into the install
+// prefix so the Agent can find a sibling flashserver-setup later.
+func (i installer) installSetupBinary(dest string) error {
+	// Prefer the payload's setup binary; otherwise install the running setup
+	// executable.
+	src := resolveBinary(i.opts.BinDir, "flashserver-setup", i.env.OS, i.env.Arch)
+	if !fileExists(src) {
+		exe, err := os.Executable()
+		if err != nil {
+			i.printf("warn: cannot resolve setup executable: %v\n", err)
+			return nil
+		}
+		src = exe
+	}
+	i.printf("install %s -> %s\n", src, dest)
+	if i.opts.DryRun || filepath.Clean(src) == filepath.Clean(dest) {
+		return nil
+	}
+	if err := copyFile(src, dest); err != nil {
+		return fmt.Errorf("%s: %w", src, err)
+	}
+	return nil
+}
+
+func copyFile(src, dest string) error {
 	in, err := os.Open(src)
 	if err != nil {
-		return fmt.Errorf("%s: %w", src, err)
+		return err
 	}
 	defer in.Close()
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {

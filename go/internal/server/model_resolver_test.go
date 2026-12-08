@@ -7,18 +7,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aodianyun/flashcli/go/internal/flashhub"
+	"github.com/aodianyun/flashcli/go/internal/paths"
 )
 
 type resolverCatalog struct {
-	calls  int
-	err    error
-	detail flashhub.Repository
-	list   []flashhub.Repository
+	calls     int
+	err       error
+	detail    flashhub.Repository
+	list      []flashhub.Repository
+	deviceIDs []string
 }
 
 func (c *resolverCatalog) ListModels(context.Context, string, string, int, string, int, int) ([]flashhub.Repository, int, int, error) {
@@ -27,15 +30,44 @@ func (c *resolverCatalog) ListModels(context.Context, string, string, int, strin
 	}
 	return nil, 0, 0, nil
 }
-func (c *resolverCatalog) GetModel(context.Context, string, string, string, string) (flashhub.Repository, error) {
+func (c *resolverCatalog) GetModel(_ context.Context, _, _, _, _, deviceID string) (flashhub.Repository, error) {
 	c.calls++
+	c.deviceIDs = append(c.deviceIDs, deviceID)
 	if c.err != nil {
 		return flashhub.Repository{}, c.err
 	}
 	return c.detail, nil
 }
+
+// identityCatalog resolves namespace/name[:version] to the same bundle ref.
+// It lets gateway tests use bundle-ish refs while exercising the production
+// rule that every external model id goes through the model catalog.
+type identityCatalog struct{}
+
+func (identityCatalog) ListModels(context.Context, string, string, int, string, int, int) ([]flashhub.Repository, int, int, error) {
+	return nil, 0, 0, nil
+}
+
+func (identityCatalog) GetModel(_ context.Context, namespace, model, version, _, _ string) (flashhub.Repository, error) {
+	if version == "" {
+		version = "1.0.0"
+	}
+	return flashhub.Repository{
+		Name: model, Version: version,
+		Organization: struct {
+			Name        string `json:"name"`
+			DisplayName string `json:"display_name"`
+		}{Name: namespace},
+	}, nil
+}
+
+func (identityCatalog) ListTags(context.Context) ([]flashhub.Tag, error) { return nil, nil }
+func (identityCatalog) PutDevice(context.Context, string, flashhub.DeviceReport) error {
+	return nil
+}
+
 func (c *resolverCatalog) ListTags(context.Context) ([]flashhub.Tag, error) { return nil, nil }
-func (c *resolverCatalog) PutDevice(context.Context, string, string, string, string) error {
+func (c *resolverCatalog) PutDevice(context.Context, string, flashhub.DeviceReport) error {
 	return nil
 }
 
@@ -50,19 +82,24 @@ func TestResolveModelBundleRefAndUpstream(t *testing.T) {
 	}}
 	s := &Server{Catalog: catalog, DeviceID: "flc_test"}
 
-	ref, fail := s.resolveModel(context.Background(), "xym/qwen3:1.0.0", "", "")
-	if fail != nil || ref.Ref != "xym/qwen3:1.0.0" || ref.Source != "bundle-ref" {
-		t.Fatalf("bundle ref = %+v fail=%+v", ref, fail)
+	// External model ids resolve through the catalog; bundle refs have no
+	// pass-through, even when they look like namespace/name:version.
+	first, fail := s.resolveModel(context.Background(), "xym/qwen3:1.0.0", "", "")
+	if fail != nil || first.Ref != "xym/qwen3:1.0.0" || first.Source != "flashhub" {
+		t.Fatalf("first = %+v fail=%+v", first, fail)
 	}
-	if catalog.calls != 0 {
-		t.Fatalf("bundle ref called catalog %d times", catalog.calls)
+	if catalog.calls != 1 {
+		t.Fatalf("catalog calls = %d", catalog.calls)
+	}
+	if len(catalog.deviceIDs) != 1 || catalog.deviceIDs[0] != "flc_test" {
+		t.Fatalf("catalog device ids = %v", catalog.deviceIDs)
 	}
 
 	got, fail := s.resolveModel(context.Background(), "Qwen/Qwen3-8B", "", "")
 	if fail != nil || got.Ref != "xym/qwen3:1.0.0" || got.Requested != "Qwen/Qwen3-8B" || got.Source != "flashhub" {
 		t.Fatalf("upstream = %+v fail=%+v", got, fail)
 	}
-	if catalog.calls != 1 {
+	if catalog.calls != 2 {
 		t.Fatalf("catalog calls = %d", catalog.calls)
 	}
 
@@ -70,8 +107,53 @@ func TestResolveModelBundleRefAndUpstream(t *testing.T) {
 	if fail != nil || cached.Ref != got.Ref || cached.Source != "cache" {
 		t.Fatalf("cached = %+v fail=%+v", cached, fail)
 	}
-	if catalog.calls != 1 {
+	if catalog.calls != 2 {
 		t.Fatalf("cache missed: calls=%d", catalog.calls)
+	}
+}
+
+// A resolved model id shares the namespace/name:version shape with a bundle
+// ref. A known alias must win, otherwise the gateway tries to download a
+// non-existent FlashHub repository (google/gemma-4-E2B-it:1.0.1 -> HTTP 404).
+func TestResolveModelPrefersCachedAliasOverBundleShape(t *testing.T) {
+	t.Setenv("FLASHCLI_HOME", t.TempDir())
+	catalog := &resolverCatalog{}
+	s := &Server{Catalog: catalog, DeviceID: "flc_test"}
+	cache := s.aliasCache(s.deviceQueryID(context.Background()))
+	cache.Put("google/gemma-4-E2B-it:1.0.1", "", modelCacheEntry{
+		Requested: "google/gemma-4-E2B-it:1.0.1",
+		Ref:       "xym/gemma4_e2b_it:1.0.1",
+		Owner:     "xym",
+		Name:      "gemma4_e2b_it",
+		Version:   "1.0.1",
+	})
+
+	got, fail := s.resolveModel(context.Background(), "google/gemma-4-E2B-it:1.0.1", "", "")
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	if got.Ref != "xym/gemma4_e2b_it:1.0.1" || got.Source != "cache" {
+		t.Fatalf("resolved = %+v", got)
+	}
+	if catalog.calls != 0 {
+		t.Fatalf("cached alias called the catalog %d times", catalog.calls)
+	}
+
+	// A fresh resync of a known alias re-asks the catalog instead of passing
+	// the model id through as a (non-existent) bundle repository.
+	catalog.detail = flashhub.Repository{
+		Name: "gemma4_e2b_it", Version: "1.0.1",
+		Organization: struct {
+			Name        string `json:"name"`
+			DisplayName string `json:"display_name"`
+		}{Name: "xym"},
+	}
+	fresh, fail := s.resolveModelWith(context.Background(), "google/gemma-4-E2B-it:1.0.1", "", "", true)
+	if fail != nil || fresh.Ref != "xym/gemma4_e2b_it:1.0.1" || fresh.Source != "flashhub" {
+		t.Fatalf("fresh = %+v fail=%+v", fresh, fail)
+	}
+	if catalog.calls != 1 {
+		t.Fatalf("fresh resolve calls = %d", catalog.calls)
 	}
 }
 
@@ -242,9 +324,7 @@ func TestResolveManagementModelForms(t *testing.T) {
 		ref       string
 		source    string
 	}{
-		{"xym/qwen3:1.0.0", "xym/qwen3:1.0.0", "bundle-ref"},
-		{"qwen3:1.0.0", "qwen3:1.0.0", "bundle-ref"},
-		{"/tmp/bundles/qwen3", "/tmp/bundles/qwen3", "local-bundle"},
+		{"xym/qwen3:1.0.0", "xym/qwen3:1.0.0", "flashhub"},
 		{"Qwen/Qwen3-8B", "xym/qwen3:1.0.0", "flashhub"},
 	} {
 		got, fail := s.resolveManagementModel(context.Background(), httptest.NewRequest(http.MethodPost, "/api/v1/models/preload", nil), tc.requested)
@@ -280,6 +360,15 @@ func TestResolveManagementModelRefreshBypassesAliasCache(t *testing.T) {
 	if catalog.calls != 1 {
 		t.Fatalf("cached resolve called catalog: %d", catalog.calls)
 	}
+	// The repo hint is not part of the alias key: a request without it still
+	// hits the same identity mapping.
+	plain := httptest.NewRequest(http.MethodPost, "/api/v1/models/preload", nil)
+	if got, fail := s.resolveManagementModel(context.Background(), plain, "Qwen/Qwen3-8B"); fail != nil || got.Ref != "xym/qwen3:1.0.0" {
+		t.Fatalf("no-repo cached resolve = %+v fail=%+v", got, fail)
+	}
+	if catalog.calls != 1 {
+		t.Fatalf("no-repo resolve called catalog: %d", catalog.calls)
+	}
 
 	got, fail := s.resolveManagementModelRequest(context.Background(), req, "Qwen/Qwen3-8B", "xym/qwen3", true)
 	if fail != nil || got.Ref != "xym/qwen3:1.0.1" {
@@ -294,6 +383,34 @@ func TestResolveManagementModelRefreshBypassesAliasCache(t *testing.T) {
 	catalog.err = errors.New("FlashHub https://x: HTTP 500")
 	if _, fail := s.resolveManagementModelRequest(context.Background(), req, "Qwen/Qwen3-8B", "xym/qwen3", true); fail == nil {
 		t.Fatal("fresh resolve must not fall back to the alias cache")
+	}
+}
+
+func TestResolveManagementModelFallsBackToCachedRefWhenCatalogDown(t *testing.T) {
+	t.Setenv("FLASHCLI_HOME", t.TempDir())
+	dir := filepath.Join(paths.Bundles(), "asr__qwen3_asr", "1.0.3")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker, _ := json.Marshal(map[string]any{
+		"ref": "asr/qwen3_asr:1.0.3", "model_id": "Qwen/Qwen3-ASR-1.7B",
+		"cache_key": "asr__qwen3_asr/1.0.3", "bundle_root": dir,
+	})
+	if err := os.WriteFile(filepath.Join(dir, flashhub.MarkerName), marker, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{Catalog: &resolverCatalog{err: errors.New("FlashHub https://x: dial tcp: timeout")}, DeviceID: "flc_test"}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/models/clean", nil)
+	got, fail := s.resolveManagementModel(context.Background(), req, "Qwen/Qwen3-ASR-1.7B")
+	if fail != nil || got.Ref != "asr/qwen3_asr:1.0.3" || got.Source != "cache" {
+		t.Fatalf("cached fallback = %+v fail=%+v", got, fail)
+	}
+
+	// A 404 is an unknown model, not an outage: do not silently route it.
+	s.Catalog = &resolverCatalog{err: errors.New("FlashHub https://x: HTTP 404")}
+	if _, fail := s.resolveManagementModel(context.Background(), req, "Qwen/Qwen3-ASR-1.7B"); fail == nil {
+		t.Fatal("404 must not fall back to a cached ref")
 	}
 }
 

@@ -20,13 +20,16 @@ every file to its audience and content.
 | [flashserver.md](flashserver.md) | users | **Start here** for the local service: overview, diagram, quick start, doc index |
 | [flashserver-install.md](flashserver-install.md) | users / admins | Install, config, ports, disk, lifecycle, uninstall, troubleshooting |
 | [flashserver-desktop.md](flashserver-desktop.md) | users | Desktop client features, model lifecycle, startup parameters, LAN access |
+| [shared_runtime_agent.md](shared_runtime_agent.md) | integrators / maintainers | Shared flashserver runtime, setup/Agent split, control API, packages, security |
+| [release_assets.md](release_assets.md) | maintainers / integrators | Published installers, embed packages, evidence, upload commands |
+| [installer_usage.md](installer_usage.md) | users / integrators | Windows/Linux desktop installs, host embedding, control API, uninstall |
 | [flashserver-api.md](flashserver-api.md) | integrators | API endpoint index and examples; schema in [openapi.yaml](../go/internal/server/openapi.yaml) |
 | [../go/internal/server/openapi.yaml](../go/internal/server/openapi.yaml) | integrators | **Authoritative** HTTP contract (embedded; served at `/openapi.yaml`) |
 | [environment.md](environment.md) | users | Environment variables the Go host reads, mirrors, cache paths |
 | [model_bundle_standard.md](model_bundle_standard.md) | integrators | Preset ref syntax + end-user runtime flow |
 | [bundle_publish_standard.md](bundle_publish_standard.md) | bundle authors | **Authoritative** manifest, entry, `.so`, FlashHub layout |
-| [app_manifest_standard.md](app_manifest_standard.md) | app authors / integrators | **Authoritative** FlashHub application manifest (v1): fields, install commands, default bundles |
-| [plans/application_install_plan.md](plans/application_install_plan.md) | maintainers | `flashcli app` install flow, state machine, rollback, commands, milestones |
+| [app_manifest_standard.md](app_manifest_standard.md) | app authors / integrators | **Authoritative** FlashHub application manifest (v1): fields, install commands, default models (model ids) |
+| [plans/application_install_plan.md](plans/application_install_plan.md) | maintainers | flashserver/desktop app install flow, state machine, rollback, API, milestones |
 | [bundle_execution_abi.md](bundle_execution_abi.md) | bundle authors | `entry.kind` backends, native process / `.so` contracts, conformance |
 | [bundle_serve_protocols.md](bundle_serve_protocols.md) | bundle authors | **Authoritative** OpenAI/Anthropic serve integration: capabilities, `ServeEngine`, endpoint I/O |
 | [bundle_asr_standard.md](bundle_asr_standard.md) | bundle authors | ASR category supplement: OpenAI-shaped transcription, capability declarations, diarization, limits |
@@ -42,8 +45,10 @@ every file to its audience and content.
 | [plans/flashserver_gateway_scheduler_plan.md](plans/flashserver_gateway_scheduler_plan.md) | maintainers | Delivery plan and mandatory compliance rules for the gateway/scheduler |
 | [architecture.md](architecture.md) | contributors | Runtime flow, local service stack, host vs bundle, caches, directory layout |
 | [module_layers.md](module_layers.md) | contributors | Host / infer / protocol ownership and the Go package map |
+| [plans/flashhub-download-reliability.md](plans/flashhub-download-reliability.md) | contributors | FlashHub Bundle validation, retries, temporary-file cleanup, and limitations |
 | [bundle_builder_guide.md](bundle_builder_guide.md) | maintainers | Bundle build, multi-CUDA matrix release, FlashHub upload |
 | [runtime-matrix.md](runtime-matrix.md) | maintainers | SM × CUDA × Python release matrix |
+| [archive/bundle_manifest_v3.md](archive/bundle_manifest_v3.md) | historical | Archived v3 manifest reference (not current) |
 
 Per-bundle commands, options, and build docs: [`bundles/`](../bundles/README.md).
 Delivery plans live in [`plans/`](plans/); Chinese mirrors use the same name plus
@@ -72,6 +77,8 @@ Delivery plans live in [`plans/`](plans/); Chinese mirrors use the same name plu
   [video erase](bundle_video_erase_standard.md)) when applicable →
   [bundle_builder_guide.md](bundle_builder_guide.md).
 - **Maintainer / contributor** — [architecture.md](architecture.md) →
-  [module_layers.md](module_layers.md) → [testing_standard.md](testing_standard.md) →
+  [module_layers.md](module_layers.md) →
+  [FlashHub download reliability](plans/flashhub-download-reliability.md) →
+  [testing_standard.md](testing_standard.md) →
   [development_verification_standard.md](development_verification_standard.md) →
   [../CONTRIBUTING.md](../CONTRIBUTING.md).

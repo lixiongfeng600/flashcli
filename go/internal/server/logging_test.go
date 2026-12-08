@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"github.com/aodianyun/flashcli/go/internal/modelview"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,22 +11,30 @@ import (
 	"github.com/aodianyun/flashcli/go/internal/host"
 )
 
-func TestJobLogsOnlyPhaseChanges(t *testing.T) {
+func TestJobLogsPhasesAndThrottledProgress(t *testing.T) {
 	InitLogFile("")
 	defer InitLogFile("")
 	job := &Job{
-		Type: "preload",
-		Ref:  "x/y:1.0.0",
-		done: make(chan struct{}),
+		Type:       "preload",
+		Ref:        "x/y:1.0.0",
+		done:       make(chan struct{}),
+		lastLogPct: -1,
 	}
-	job.emit("weights", "10%")
-	job.emit("weights", "20%")
+	job.emit("weights", "3/7 files  1.5 MiB/s  10%")
+	job.emit("weights", "4/7 files  1.6 MiB/s  11%")
+	job.emit("weights", "5/7 files  1.7 MiB/s  20%")
 	job.emit("runtime", "preparing venv")
 	job.finish(nil)
 
 	text := strings.Join(serverLogLines(50), "\n")
-	if got := strings.Count(text, "preload x/y:1.0.0 [weights]"); got != 1 {
-		t.Fatalf("weights phase logged %d times:\n%s", got, text)
+	if got := strings.Count(text, "preload x/y:1.0.0 [weights]"); got != 2 {
+		t.Fatalf("weights progress logged %d times (want 10%% and 20%% milestones):\n%s", got, text)
+	}
+	if !strings.Contains(text, "1.5 MiB/s") {
+		t.Fatalf("progress milestone lost the transfer rate:\n%s", text)
+	}
+	if strings.Contains(text, "[weights] 4/7") {
+		t.Fatalf("11%% milestone should be throttled:\n%s", text)
 	}
 	if got := strings.Count(text, "preload x/y:1.0.0 [runtime]"); got != 1 {
 		t.Fatalf("runtime phase logged %d times:\n%s", got, text)
@@ -33,8 +42,22 @@ func TestJobLogsOnlyPhaseChanges(t *testing.T) {
 	if got := strings.Count(text, "preload x/y:1.0.0 [done]"); got != 1 {
 		t.Fatalf("done logged %d times:\n%s", got, text)
 	}
-	if strings.Contains(text, "10%") || strings.Contains(text, "20%") {
-		t.Fatalf("progress detail leaked into the service log:\n%s", text)
+}
+
+func TestProgressPercent(t *testing.T) {
+	cases := map[string]struct {
+		want int
+		ok   bool
+	}{
+		"3/7 files  1.5 MiB/s  10%": {10, true},
+		"files  42%":                {42, true},
+		"no progress here":          {0, false},
+	}
+	for msg, c := range cases {
+		got, ok := progressPercent(msg)
+		if got != c.want || ok != c.ok {
+			t.Errorf("progressPercent(%q) = %d,%v want %d,%v", msg, got, ok, c.want, c.ok)
+		}
 	}
 }
 
@@ -64,7 +87,7 @@ type countingSource struct {
 	storage int
 }
 
-func (c *countingSource) Models(context.Context) ([]host.Model, error) {
+func (c *countingSource) Models(context.Context) ([]modelview.Model, error) {
 	c.models++
 	return nil, nil
 }

@@ -17,10 +17,27 @@ preflight, weight downloads, the bundle venv, and serve. Anything not listed her
 | `FLASHCLI_RUNTIMES_DIR` | `$FLASHCLI_HOME/runtimes` | Bundle venv + `.runtime.json` markers. |
 | `FLASHCLI_BUNDLES_DIR` | `$FLASHCLI_HOME/bundles` | Synced bundle tree + `.flashcli_bundle.json` markers (`<dir>/<name>/<version>`, shared by all environments). |
 | `FLASHCLI_MODELS_DIR` | `$FLASHCLI_HOME/models` | v4 weights store (`<dir>/store/<source>/<repo>@<revision>-<hash>/`; extra weights default `extra/<key>/`) with the host's `.flashcli_download.json` expected set and `.flashcli_download.incomplete` marker. |
-| `FLASHCLI_FLASHHUB_API` | `https://flashhub-api.aodianyun.com/api/v1/repos` | FlashHub API base for bundle refs and python-standalone. Browse at [flashhub.top](https://flashhub.top). |
+| `FLASHCLI_FLASHHUB_API` | `https://flashhub-api.aodianyun.com/api/v1/repos` | FlashHub API base for model/bundle resolution. Browse at [flashhub.top](https://flashhub.top). |
 | `FLASHCLI_FLASHHUB_WEB_API` | `https://flashhub-api.aodianyun.com/api/v1` | FlashHub web API base for catalog/device/model resolution (`/models`, `/devices`, `/tags`). When only `FLASHCLI_FLASHHUB_API` is overridden, it is derived by trimming `/repos`. |
 | `FLASHCLI_DEVICE_ID` | unset | Optional final override for the internal FlashHub device id. Never exposed by the public API and never written to disk by flashserver. |
+| `FLASHCLI_HARDWARE_VENDOR` / `_MODEL` / `_SERIAL` | unset | Optional raw DMI overrides for the device report. Windows-managed WSL setup injects the Windows host values; direct WSL/Linux reads `/sys/class/dmi/id`. Never exposed by the public API. |
 | `FLASHCLI_GO_RELEASE_BASE` | unset | Overrides the release asset root for `install.sh` and `flashcli upgrade` (for example a local mirror or an acceptance HTTP server). It must contain `v<version>/<asset>` and `v<version>/sha256sums.txt`. |
+| `FLASHCLI_WSL_DISTRO` | unset → `flashserver_test_ubuntu24` (created/reused under `D:\WSL`) | Explicit WSL distro for Windows test/release runs. Unset lets the runner clone the prepared `Ubuntu-24.04` template into the disposable test distro; see the test harness notes below. |
+| `FLASHCLI_WSL_USER` | `root` | WSL user for the delegated Linux run. Root is required for the mandatory native package install smoke; a custom user must be able to install packages and manage `flashserver`. |
+
+The two `FLASHCLI_WSL_*` variables are read by the Windows test runner
+(`scripts/test.py`), not by the Go host.
+
+Test-harness variables are documented in
+[testing_standard.md](testing_standard.md) §5/§9 and
+[release_verification_standard.md](release_verification_standard.md) §3. In
+short: `FLASHCLI_TEST_WSL_ROOT` (default `D:/WSL`), `FLASHCLI_TEST_WSL_SOURCE`
+(`auto|clone|rootfs`), `FLASHCLI_TEST_WSL_CREATE`, `FLASHCLI_TEST_WSL_RESET`,
+`FLASHCLI_TEST_WSL_ROOTFS`, `FLASHCLI_TEST_WSL_INSTALLER_DISTRO`,
+`FLASHCLI_ALLOW_HOST_WSL`, `FLASHCLI_ALLOW_HOST_INSTALL_SMOKE`, and
+`FLASHCLI_TEST_HEARTBEAT_S`. Linux **package builds** still require the Ubuntu
+22.04 baseline; use a 22.04 Linux/WSL build host or set an explicit
+`FLASHCLI_WSL_DISTRO` for package targets.
 
 `~/.flashcli` holds runtime data only. The host binary is installed to
 `/usr/local/bin` (root) or `~/.local/bin` (user); a `--from-source` checkout
@@ -44,9 +61,11 @@ selected cell has tagged `.so`, check host glibc/libstdc++, and ensure CUDA user
 (`libcublas`/`libcudart`) — using the host loader when already present, else `pip install` the
 matching `nvidia-*` wheels into the bundle venv.
 
-For native bundles, host ABI checks use `readelf` or `objdump`. If neither is found,
-the host installs `binutils` when running as root with system auto-install enabled,
-or fails with the package hint instead of silently skipping the ABI check.
+For native bundles, host ABI checks parse the ELF `.gnu.version_r` section
+in-process. `readelf`/`objdump`/`binutils` are not required, and the ABI check
+itself never runs `apt-get` (so clock drift or a restricted package index cannot
+block preload). `FLASHCLI_AUTO_INSTALL_SYSTEM` still governs installation of
+bundle-declared build capabilities such as a C/C++ compiler.
 
 ## Weight downloads
 
@@ -95,7 +114,8 @@ some CDNs than a fixed worker pool. It is optional and never required:
 FLASHCLI_M314DL_BIN
 → m314dl on PATH
 → ~/.flashcli/tools/m314dl/<version>/m314dl
-→ provision from the Gitee mirror, then the upstream GitHub release
+→ provision: Gitee mirror then upstream GitHub (mirrors on),
+  GitHub then Gitee mirror (mirrors off)
 → built-in downloader
 ```
 
@@ -110,13 +130,13 @@ m314dl is **not shipped** with flashcli. Provisioning is pinned to a version,
 verified against the SHA-256 table in `go/internal/m314dl/m314dl.go` (or the
 release `checksums.txt` for an unknown version), and cached offline. Maintainers
 mirror a release with `bash scripts/mirror_m314dl.sh --upload` (Gitee tag
-`tools-m314dl-v<version>` in `aodiansoft/flashcli`).
+`tools-m314dl-v<version>` in the dedicated `aodiansoft/flashcli-tools` repo).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `FLASHCLI_M314DL_BIN` | none | Explicit m314dl binary; skips resolution and provisioning. |
 | `FLASHCLI_M314DL_VERSION` | `0.3.19` | Version to provision when none is installed. |
-| `FLASHCLI_M314DL_BASE` | Gitee mirror, then GitHub | Comma-separated release bases. Each must serve the platform archive and `checksums.txt`. |
+| `FLASHCLI_M314DL_BASE` | mirror setting (Gitee↔GitHub) | Comma-separated release bases tried before the built-in order. Each must serve the platform archive and `checksums.txt`. |
 | `FLASHCLI_M314DL_SHA256` | pinned | Override the expected SHA-256 of the current platform archive. |
 | `FLASHCLI_M314DL_AUTO_INSTALL` | `1` | Set `0` to resolve only (never download m314dl). |
 
@@ -124,7 +144,7 @@ mirror a release with `bash scripts/mirror_m314dl.sh --upload` (Gitee tag
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `FLASHCLI_BUNDLE_PIP_SPEC` | — | Pip spec for `flashcli-bundle[infer]` installed into bundle venvs (e.g. a local `…/flashcli-bundle[infer]`). Highest precedence. |
+| `FLASHCLI_BUNDLE_PIP_SPEC` | — | Pip spec for `flashcli-bundle[infer]` installed into bundle venvs. Packages set it to the bundled `flashcli_bundle-<version>-py3-none-any.whl[infer]`; a local `…/flashcli-bundle[infer]` source tree also works (it must be writable: pip/uv build it in place). Highest precedence. |
 | `FLASHCLI_INSTALL_REPO` / `FLASHCLI_INSTALL_REF` | from `~/.flashcli/install.env` | Release-install fallback for `flashcli-bundle[infer]`; release installs pin the ref to the release tag (`v<version>`), any `flashcli` command re-pins it after an upgrade, and source builds write `FLASHCLI_BUNDLE_PIP_SPEC` instead. |
 | `FLASHCLI_INSTALL_COMMIT` | from `~/.flashcli/install.env` | Source-build commit (diagnostics; not used for resolution). |
 | `FLASHCLI_BASE_PYTHON` | auto | Base interpreter for the bundle venv. |
@@ -159,10 +179,18 @@ Standalone Python provisioning (when the bundle `python_abi` is missing):
 | `FLASHCLI_AUTO_INSTALL_BUNDLE_PYTHON` | `1` | Auto-install python-build-standalone into `$FLASHCLI_HOME/python/`. `0` disables. |
 | `FLASHCLI_PYTHON_ROOT` | `$FLASHCLI_HOME/python` | Standalone Python prefix. |
 | `FLASHCLI_PYTHON_ENV` | `$FLASHCLI_HOME/python-runtime.env` | Env file written with `FLASHCLI_PY<abi>_BIN=…`. |
-| `FLASHCLI_PYTHON_REPO` | `{FLASHCLI_FLASHHUB_API}/flashcli-bundle/python-standalone:1.0.0` | python-standalone repo URL. |
-| `FLASHCLI_PYTHON_STANDALONE_URL` | — | Direct tarball URL (overrides manifest resolution). |
-| `FLASHCLI_PYTHON_STANDALONE_MANIFEST` | — | Local `python-standalone.json` path. |
+| `FLASHCLI_PYTHON_MIRROR_BASE` | `https://gitee.com/aodiansoft/flashcli-tools/releases/download/tools-python-standalone-v%s` | Gitee tools mirror (`%s` is the python-build-standalone tag). Point at a private mirror if needed; it must serve `python-standalone.json` with a `sha256` for every tarball. |
 | `FLASHCLI_PYTHON_STANDALONE_TAG` | `20260602` | python-build-standalone tag. |
+| `FLASHCLI_PYTHON_STANDALONE_GITHUB_API` | `https://api.github.com` | Upstream release API. |
+| `FLASHCLI_PYTHON_STANDALONE_GITHUB_REPO` | `astral-sh/python-build-standalone` | Upstream release repository. |
+
+Resolution order for a bundle's `python_abi`:
+`FLASHCLI_PY<abi>_BIN` → `$FLASHCLI_HOME/python/<3.x>/bin` → matching
+`python3.12` on `PATH` → `FLASHCLI_BASE_PYTHON` → auto-install from the **Gitee
+tools mirror then GitHub** (mirrors on) or **GitHub then the Gitee tools
+mirror** (mirrors off), verified with SHA256SUMS. A system interpreter of the
+exact minor version avoids the download entirely; Ubuntu 24.04 normally
+satisfies `python_abi=312`.
 
 ## Behavior and upgrade
 
@@ -177,7 +205,6 @@ Standalone Python provisioning (when the bundle `python_abi` is missing):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `FLASHCLI_BIN` | same directory as `flashserver` | `flashcli` binary the daemon spawns for serve children; also used by `modelrun` when the binary is not beside it or on `PATH`. |
-| `FLASHCLI_API_BASE` | `http://127.0.0.1:8790/v1` | Gateway URL written by `flashcli app` setup; client-side only. The daemon passes `{base_url}` as an argument instead of exporting this variable. |
 | `FLASHCLI_SETUP_PYTHON` | `python3` / `python` | Interpreter used to run application `setup.scripts`; set it when the daemon's default interpreter cannot run the script. |
 
 ## Mirrors (China-friendly)
@@ -242,7 +269,7 @@ Engine mode does **not** set `FLASHCLI_CHECKPOINT` (weights are passed to `RunEn
 | `HF_DATASETS_OFFLINE` | `1` (set by host) | Same for `datasets`. |
 | `FLASHCLI_SERVE_LOG_LEVEL` | `INFO` | Application log level for `flashcli serve`. |
 | `FLASHCLI_UVICORN_LOG_LEVEL` | `info` | Uvicorn access/error level. |
-| `FLASHCLI_SERVE_BUSY_TIMEOUT_SEC` | `0` | How long a request waits for a free inference slot before `503` (`0` = fail immediately when busy). |
+| `FLASHCLI_SERVE_BUSY_TIMEOUT_SEC` | `0` | How long a request waits for a free inference slot before `429` (`0` = fail immediately when busy). |
 
 ## Internal (do not rely on in entry code)
 

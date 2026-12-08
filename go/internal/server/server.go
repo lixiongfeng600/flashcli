@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/aodianyun/flashcli/go/internal/modelview"
 	"io"
 	"log"
 	"net"
@@ -14,12 +15,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/aodianyun/flashcli/go/internal/apps"
+	"github.com/aodianyun/flashcli/go/internal/errs"
 	"github.com/aodianyun/flashcli/go/internal/flashhub"
 	"github.com/aodianyun/flashcli/go/internal/gpu"
 	"github.com/aodianyun/flashcli/go/internal/host"
+	"github.com/aodianyun/flashcli/go/internal/modelref"
 	"github.com/aodianyun/flashcli/go/internal/modelrun"
 	"github.com/aodianyun/flashcli/go/internal/paths"
 	"github.com/aodianyun/flashcli/go/internal/version"
@@ -27,14 +31,28 @@ import (
 
 // Source supplies local cached state to the API.
 type Source interface {
-	Models(context.Context) ([]host.Model, error)
+	Models(context.Context) ([]modelview.Model, error)
 	Storage(context.Context) ([]host.Area, error)
 }
 
-type defaultSource struct{}
+type defaultSource struct {
+	DeviceID func(context.Context) string
+}
 
-func (defaultSource) Models(context.Context) ([]host.Model, error) { return host.ListModels() }
-func (defaultSource) Storage(context.Context) ([]host.Area, error) { return host.Storage(), nil }
+func (d defaultSource) Models(ctx context.Context) ([]modelview.Model, error) {
+	tag := ""
+	if d.DeviceID != nil {
+		tag = modelref.DeviceTag(d.DeviceID(ctx))
+	}
+	return modelview.ListModelsForDevice(tag)
+}
+func (d defaultSource) Storage(ctx context.Context) ([]host.Area, error) {
+	tag := ""
+	if d.DeviceID != nil {
+		tag = modelref.DeviceTag(d.DeviceID(ctx))
+	}
+	return host.StorageForDevice(tag), nil
+}
 
 // Server is the local flashserver daemon. It schedules models; inference runs
 // in separate `flashcli serve` processes.
@@ -90,8 +108,7 @@ type Server struct {
 	deviceCPUModel string
 
 	modelCacheMu       sync.Mutex
-	modelCache         map[string]modelCacheEntry
-	modelCacheLoaded   bool
+	modelCache         *modelref.Cache
 	modelCacheDeviceID string
 
 	preloadMu sync.Mutex
@@ -140,6 +157,7 @@ func New(addr string) *Server {
 		CPUFallback:              "no-gpu-runtime",
 	}
 	s.buildScheduler()
+	s.Source = defaultSource{DeviceID: s.deviceQueryID}
 	return s
 }
 
@@ -317,7 +335,7 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	ln, err := net.Listen(network, s.Addr)
 	if err != nil {
-		return err
+		return listenError(s.Addr, err)
 	}
 	srv := &http.Server{
 		Handler:           s.Handler(),
@@ -347,12 +365,21 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "version": version.Version})
 }
 
+// listenError explains a failed bind, which otherwise only reaches the service
+// journal as "bind: address already in use".
+func listenError(addr string, err error) error {
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return fmt.Errorf("listen %s: %w (port is already in use; stop the other process or set \"addr\" in /etc/flashserver/config.json to a free port)", addr, err)
+	}
+	return errs.Wrap("listen "+addr, err)
+}
+
 func (s *Server) version(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"version": version.Version})
 }
 
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
-	var models []host.Model
+	var models []modelview.Model
 	if s.Source != nil {
 		var err error
 		models, err = s.Source.Models(r.Context())

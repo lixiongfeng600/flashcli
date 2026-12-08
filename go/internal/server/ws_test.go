@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"github.com/aodianyun/flashcli/go/internal/modelview"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,6 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/aodianyun/flashcli/go/internal/gpu"
-	"github.com/aodianyun/flashcli/go/internal/host"
 )
 
 func TestWebSocketStreamsSystem(t *testing.T) {
@@ -57,8 +57,8 @@ func TestWebSocketStreamsSystem(t *testing.T) {
 }
 
 func TestWebSocketModelsIncludeSchedulerState(t *testing.T) {
-	source := matrixSource{models: []host.Model{{
-		Ref: "demo:1", CacheKey: "demo/1", BundleCached: true,
+	source := matrixSource{models: []modelview.Model{{
+		Ref: "xym/demo:1.0.0", CacheKey: "demo/1", BundleCached: true,
 		WeightsCached: true, Serve: true,
 	}}}
 	s := &Server{

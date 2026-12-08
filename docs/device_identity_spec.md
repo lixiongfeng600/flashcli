@@ -10,9 +10,10 @@ id mapping used by flashserver. Device identity is never exposed to clients.
 | Name | Visibility | Purpose |
 |---|---|---|
 | `device_uuid` | internal only | stable host identity material; never sent to FlashHub |
-| `device_id` | internal only | opaque `flc_...` id sent to `/devices/{id}` and `/models?device_id=` |
+| `device_id` | internal only | opaque `flc_...` id sent to `/devices/{id}` and the model-catalog `device_id` query |
 | `gpu_uuid` | internal only | physical GPU identity used by the device hash |
 | `gpu_model` | reported | normalized host GPU model, e.g. `sm89-cu130-linux-x86_64` |
+| `hardware` | reported (not identity) | raw DMI vendor/model/serial sent to FlashHub; normalized server-side and never exposed by public APIs |
 
 External clients never send or receive `device_id`. Desktop and OpenAI clients
 call flashserver only; flashserver is the only FlashHub client.
@@ -93,12 +94,18 @@ Windows owns the host facts and computes the final id:
 Windows installer/launcher
   -> read SMBIOS UUID + GPU facts (the linux runtime cell key + physical GPU UUIDs)
   -> derive device_id
-  -> write FLASHCLI_DEVICE_ID into the WSL service unit environment
+  -> read Windows DMI vendor/model/serial
+  -> write FLASHCLI_DEVICE_ID and FLASHCLI_HARDWARE_{VENDOR,MODEL,SERIAL}
+     into the WSL service unit environment
 ```
 
 The GPU component is the same normalized runtime cell key WSL reports
 (`sm<cap>-cu<tag>-linux-<arch>`), so the hash inputs match the direct-WSL path
 whenever both can read the same host UUID.
+
+WSL's own `/sys/class/dmi/id/*` is virtual-machine data, not the Windows host.
+The injected `FLASHCLI_HARDWARE_*` values take precedence in the Linux reader;
+direct WSL and native Linux read their local DMI instead.
 
 flashserver uses the injected id without recomputing. Deleting and reinstalling
 the WSL distribution therefore keeps the same id. The id is a service environment
@@ -117,38 +124,88 @@ the direct-WSL path.
 
 - Start: asynchronous `PUT /api/v1/devices/{device_id}` with the runtime key
   (`gpu_model`: GPU cell key, or `cpu-<os>-<arch>` on CPU-only hosts),
-  `device_name`, and `cli_version`.
-- Catalog: `GET /api/v1/models?device_id=<id>`; without an id, call
-  `GET /api/v1/models` without the parameter. When FlashHub reports the device
-  as unbound (`organization_id: 0`), the result is an empty model list; there
-  is no public-catalog fallback.
+  `device_name`, `cli_version`, and the optional raw DMI
+  `hardware: {vendor, model, serial}`. Vendor and model are sent together;
+  serial is optional. FlashHub normalizes the values and uses the whole-machine
+  model before the GPU tag for organization matching.
+- Catalog: `GET /api/v1/models/{namespace}/{model}?device_id=<id>` (plus
+  optional `version`/`repo`); without an id, omit the parameter. When FlashHub
+  reports the device as unbound (`organization_id: 0`), the model list is
+  empty; there is no public-catalog fallback.
 - A report failure never blocks the gateway.
+- FlashHub URLs embedded in errors/logs redact the internal `device_id`
+  (`device_id=redacted`, `/devices/redacted`). It is never returned by the
+  public API.
 - A device id change invalidates the model alias cache.
 
 ## 9. Model mapping
 
-Requests may use:
+Requests use a FlashHub model id:
 
 | Request `model` | Behavior |
 |---|---|
-| `owner/name:version` | legacy bundle ref; use directly |
-| `namespace/model` | resolve via the FlashHub catalog (`GET /api/v1/catalog/{namespace}/{model}`) |
-| upstream id with multiple publishes | use selected/republished version; explicit repo/version via `X-Flashcli-Repo` / `X-Flashcli-Version` |
+| `namespace/model[:version]` | resolve via the FlashHub catalog (`GET /api/v1/catalog/{namespace}/{model}`) |
+| upstream id with multiple publishes | the catalog picks the canonical publish; an explicit `repo` hint may select another publish for this resolution only. It is not part of the model identity or cache key |
 | unknown | `404 model_not_found` |
 | unresolved/non-bundle | `422 model_not_resolvable` |
 | catalog unavailable | `503 catalog_unavailable` |
+| full bundle ref | rejected; bundle refs are internal |
 
-The response `model` echoes the requested value. The resolved bundle ref is used
-for cache, scheduler, resident, lease, and preload; it is available for
-diagnostics as `X-Flashcli-Bundle-Ref` where applicable.
+The response `model` echoes the requested model id. The resolved bundle ref is
+used for cache, scheduler, resident, lease, and preload; it is never accepted as
+input or returned in a response header. The model-list payloads (`GET /api/v1/models`
+and the `/api/v1/ws` `models` snapshot) expose it only as the display-only
+`bundle_ref` field.
+
+The local mapping is `(model_name, model_version, device_tag) -> bundle_ref`.
+A versionless request resolves to the latest version; a versioned request is
+exact. `/api/v1/models` returns one normalized `namespace/model:version` row per
+identity. `repo`/`X-Flashcli-Repo` is an optional resolution hint for an explicit
+advanced operation; it never creates a second mapping for the same identity.
+Normal desktop preload/resync does not send it.
 
 ## 10. Caching
 
-The resolver keeps an in-memory cache and a versioned alias cache under
-`$FLASHCLI_HOME/flashserver/model-aliases.json`. The alias cache is not device
-identity state and can be deleted safely. It stores a non-reversible device tag,
-never the device id. Cache entries are keyed by requested model plus explicit
-repo/version and invalidated when `device_id` changes. Aliases persist across
-restarts; a `namespace/model` keeps resolving to its stored bundle ref until
-an explicit preload with `refresh=true` (the desktop resync option), a device
-change, or removal of the alias file.
+The gateway and app installs share one resolver and one alias cache under
+`$FLASHCLI_HOME/flashserver/model-aliases.json`. Only flashserver resolves model
+ids, so only the daemon derives `device_id` (or uses `FLASHCLI_DEVICE_ID`) and
+scopes the cache; if no device id is available, caching is disabled rather than
+reusing an unscoped entry. The CLI is bundle-ref based, never resolves model
+ids, and neither reads nor writes this cache. The alias cache is not device
+identity state and can be deleted safely. It stores a non-reversible device
+tag, never the device id.
+Cache entries are keyed by the normalized model name, version, and device tag.
+A repo hint is diagnostics only and never part of the key. A pre-device-tag
+alias file is accepted once and rewritten with the current tag; a different
+non-empty tag still invalidates it. Aliases persist across restarts; a
+`namespace/model` keeps resolving to its stored bundle ref until an explicit
+preload with `refresh=true` (the desktop resync option), a device id change, or
+deletion of the alias file. A model version has exactly one active bundle ref.
+`GET /api/v1/models` returns one normalized row per `(model_name, version)`;
+clean with a version removes that version and clean without a version removes
+every cached version; resync may replace the ref for the same identity. The
+list is scoped to the current device tag; legacy markers without a tag are
+accepted as current, and another device's caches stay on disk until cleaned by
+model id.
+
+## 11. Upgrade from a previous release
+
+An upgrade of flashcli/flashserver does not re-download or expire the existing
+cache. `bundles/`, `models/`, and `runtimes/` are kept in place and are
+normalized lazily:
+
+- A marker written by the current release (`model_name`, `model_version`,
+  `device_tag`) is used as-is, including offline.
+- A legacy marker without those fields is normalized from its recorded
+  `model_id`/`model_ids` or the alias cache, then listed and reused without a
+  network pull. The next successful pull rewrites the marker.
+- A legacy marker that cannot be identified is not shown as a model row. It is
+  reported in the `stale_models` storage rollup and removed by
+  `cache clean`/`stale_models` or `flashcli bundle clean`.
+- A cache from another device tag is hidden from the current device list, counted
+  in `stale_models`, and removed by the same cache-clean targets. Assets still
+  referenced by the current device are kept.
+
+Only an explicit preload/run miss or a resync (`refresh=true`) asks FlashHub for
+a new resolution. A complete cache that satisfies bundle readiness keeps working
+offline after the upgrade.

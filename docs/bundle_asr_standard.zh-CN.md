@@ -13,12 +13,12 @@
 >
 > **FlashCLI 集成方式。** 新 ASR bundle 使用 `format_version: 4`，可采用以下任一形式：
 >
-> - **engine 模式（完整契约）**：用 `register_routes(app)` 注册 `/v1/audio/transcriptions` / `translations` 和 `/v1/audio/spec`；自定义路由优先于 host 默认路由。host 默认的 `ServeEngine.transcribe` 路由只提供标准 OpenAI 转写子集，不提供下面的完整契约；
+> - **engine 模式（完整契约）**：用 `register_routes(app)` 注册 `/v1/audio/transcriptions` 和 `/v1/audio/spec`；翻译不在本规范范围内（见 §12.2）。自定义路由优先于 host 默认路由。host 默认的 `ServeEngine.transcribe` 路由只提供标准 OpenAI 转写子集，不提供下面的完整契约；
 > - **script 模式**：由 bundle 自己启动 HTTP 服务，完整实现下面的契约。
 >
-> 在 `entry.serve.capabilities` 中声明 `openai.audio.transcriptions`（支持翻译时再加 `openai.audio.translations`）。
+> 在 `entry.serve.capabilities` 中声明 `openai.audio.transcriptions`；`/v1/audio/translations` 不在本规范范围内（§12.2）。
 >
-> **网关透传。** flashserver `/v1` 网关会代理 `/v1/audio/transcriptions` / `translations`，并把 `/v1/audio/spec` 等自定义路径透传到模型 serve 端点。额外的 multipart 字段会被转发，但模型必须能容忍。按模型声明的 `parameters` / `limits` 位于 `/v1/audio/spec.models[]`。body 不带 `model` 的自定义路径用 `?model=<full-ref>` 选择模型，见 [bundle_serve_protocols.zh-CN.md](bundle_serve_protocols.zh-CN.md) §1.2。
+> **网关透传。** flashserver `/v1` 网关会代理 `/v1/audio/transcriptions`（以及 host 暴露时的 `/v1/audio/translations`），并把 `/v1/audio/spec` 等自定义路径透传到模型 serve 端点。额外的 multipart 字段会被转发，但模型必须能容忍。按模型声明的 `parameters` / `limits` 位于 `/v1/audio/spec.models[]`。body 不带 `model` 的自定义路径用 `?model=<namespace/model>` 选择模型，见 [bundle_serve_protocols.zh-CN.md](bundle_serve_protocols.zh-CN.md) §1.2。
 
 ## 0. 规范定位
 
@@ -57,11 +57,13 @@
 | POST | `/v1/audio/transcriptions` | 转写，`multipart/form-data` |
 | GET | `/v1/audio/spec` | 规范版本与模型声明注册表（`models[]`） |
 
+`/v1/audio/translations` 不在本规范范围内，见 §12.2。
+
 `GET /v1/audio/spec` 返回规范版本和模型声明注册表：
 
 ```json
 {
-  "spec_version": "2026-11-26",
+  "spec_version": "2026-12-03",
   "models": [
     {
       "id": "moss-transcribe-diarize",
@@ -86,13 +88,13 @@
 | 字段 | 必需 | 默认 | 约定 |
 |---|---|---|---|
 | `file` | MUST | — | 音频文件。网关不要求客户端预转码；解码由模型侧负责；格式须在模型的 `limits.formats` 内 |
-| `model` | MUST | — | 直连服务时必须匹配部署模型 id；经 flashserver 代理时网关原样转发客户端值（FlashHub `namespace/model` 或 bundle ref），引擎必须把它当作不透明字段，不能校验。不支持别名 |
+| `model` | MUST | — | 不透明选择值（FlashHub `namespace/model` id）；不得用 `model_id` 校验（见 `bundle_publish_standard.zh-CN.md` §4.3.1）。 |
 | `language` | MAY | `auto` | 单个语言提示，ISO-639-1（`zh`/`en`/`yue`） |
 | `languages[]` | MAY | `[]` | 本次音频**可能**包含的语言集合，ISO-639-1；与 `language` 可共存；模型不支持集合时按 §6 降级 |
 | `prompt` | MAY | `""` | **术语/上下文提示**，不是指令（见 §3.2） |
 | `response_format` | MAY | `json` | `json` / `text` / `srt` / `verbose_json` / `vtt` / `diarized_json` |
 | `temperature` | MAY | `0` | 非 0 且模型确定性解码时降级（见 §6） |
-| `timestamp_granularities[]` | MAY | `[]` | `word` / `segment`；显式请求模型不具备的粒度时拒绝（见 §6） |
+| `timestamp_granularities[]` | MAY | `["segment"]` | `word` / `segment`；仅在 `response_format=verbose_json` 时生效（其他格式忽略）；显式请求模型不具备的粒度时拒绝（见 §6） |
 | `stream` | MAY | `false` | 本规范不定义流式响应；模型不支持时 422 |
 | `include[]` | MAY | `[]` | 额外返回信息，目前仅 `logprobs`；不支持时降级 |
 | `keywords[]` | MAY | `[]` | 热词/术语引导；模型无独立通道时由网关转换（如拼进转写指令的“热词提示”） |
@@ -100,6 +102,8 @@
 | `known_speaker_references[]` | MAY | `[]` | 与名称按顺序对应的参考音频，data URL，每段 2–10 秒（见 §3.4） |
 | `chunking_strategy` | MAY | `auto` | `auto` / `vad` / `fixed` / `none`；是否支持及处理方式由模型声明（见 §8） |
 | `strict` | MAY | `false` | 本规范扩展，见 §6 |
+
+`timestamp_granularities[]` 只控制 `verbose_json` 的时间戳字段：`segment` 决定 `segments`，`word` 决定 `words`。`srt`/`vtt` 的时间轴由字幕格式本身决定；`json`/`text`/`diarized_json` 不使用该参数。在 `verbose_json` 下，仅当 `segment` 生效（默认即包含）时服务端才有义务返回 `segments`；若请求只含 `word` 而不含 `segment`，`segments` 允许为 `null`。
 
 ### 3.1 时间
 
@@ -305,7 +309,7 @@
   "usage": { "type": "duration", "seconds": 193.813 },
   "x_gateway": {
     "model": "qwen3-asr-1.7b",
-    "spec_version": "2026-11-26",
+    "spec_version": "2026-12-03",
     "degraded": [],
     "provider": {}
   }
@@ -320,6 +324,7 @@
 
 ```json
 {
+  "task": "transcribe",
   "duration": 193.813,
   "language": null,
   "text": "够了，这已经是你第四次了……",
@@ -341,15 +346,16 @@
   "usage": { "type": "duration", "seconds": 193.813 },
   "x_gateway": {
     "model": "moss-transcribe-diarize",
-    "spec_version": "2026-11-26",
+    "spec_version": "2026-12-03",
     "degraded": [],
     "provider": { "segments_source": "segments", "segmentation": "native" }
   }
 }
 ```
 
+- `task`：固定为 `"transcribe"`；翻译不在本规范范围内（见 §12.2）。
 - `language`：允许为 `null`（本地模型不回报检测结果时），这是对 OpenAI required 字段的必要偏离。
-- `segments` 元素与 OpenAI `TranscriptionSegment` 对齐；模型不提供的数值字段置 `null`。
+- `segments`：元素与 OpenAI `TranscriptionSegment` 对齐；模型不提供的数值字段置 `null`。仅当 `segment` 粒度生效（默认）时提供；仅请求 `word` 时允许为 `null`（见 §5.5）。
 - **说话人不在 `verbose_json` 的 segment 中**；需要说话人时使用 `diarized_json`。
 - `words`：仅当显式请求 `word` 粒度且模型支持时出现；否则为 `null`。
 
@@ -373,7 +379,7 @@
   "usage": { "type": "duration", "seconds": 193.813 },
   "x_gateway": {
     "model": "moss-transcribe-diarize",
-    "spec_version": "2026-11-26",
+    "spec_version": "2026-12-03",
     "degraded": [],
     "provider": { "speaker_labels": { "A": "S01", "B": "S02" } }
   }
@@ -393,6 +399,13 @@
 | `srt` | `text/plain; charset=utf-8` | SubRip；有说话人时 cue 文本前缀 `[S01] `（本规范的字幕扩展，使用模型原生说话人标签） |
 | `vtt` | `text/plain; charset=utf-8` | WebVTT；同上 |
 
+- `srt` / `vtt` MUST 以 **segment 级时间**渲染，**每个 segment 一条 cue**；不得按词或按固定长度切分。
+- cue 文本 = `segment.text`（trim 后；有说话人时加 `[S01] ` 前缀）。作为非强制归一化，bundle SHOULD 将 cue **正文**中的字面 `-->` 替换为 `->`，避免与时间轴分隔符混淆；时间轴行本身仍使用 `-->`。
+- `srt`：序号从 1 开始，时间使用 `HH:MM:SS,mmm`，cue 之间空行。
+- `vtt`：首行为 `WEBVTT`，时间使用 `MM:SS.mmm`（≥1 小时用 `HH:MM:SS.mmm`），小数点为 `.`，cue 之间空行。
+- `text` 为纯文本转写，不含时间戳；其行结构不属于契约。
+- `timestamp_granularities` 不影响 `srt` / `vtt`；字幕始终使用 segment 级时间。若模型只有词级时间，bundle MUST 先聚合为 segment（至少退化为下方单条 cue），而不是拒绝请求。
+- `srt` / `vtt` 需要时间戳能力。bundle 只有在能产生 segment 级时间（原生 `segments`，或可聚合的 `word` 时间）时才可在 `parameters.response_format.values` 中声明它们。`segment` 与 `word` 都不支持的模型 MUST 对 `srt` / `vtt` 请求返回 `422 unsupported_parameter`（指向 `response_format`），MUST NOT 伪造覆盖整段音频的单条 cue。下方单条 cue 兜底仅适用于具备时间能力、但本次请求未产出 segment 的模型。
 - `segments` 为空而 `text` 非空时，字幕渲染为单条 cue（`0 → duration`），保证输出永远可解析。
 - 纯文本格式无法携带 `degraded`；需要可观测性时 MUST 使用 JSON 格式。
 
@@ -403,8 +416,8 @@
 | `languages: null` | 模型无语言检测能力 / 未回报 |
 | `languages: []` | 有能力，但未能可靠检测 |
 | `language: null` | 未检测到 / 模型不回报 |
-| `segments: null`（verbose） | 模型无句级时间戳能力 |
-| `segments: []`（verbose） | 有能力，但音频内无语音 |
+| `segments: null`（verbose） | `segment` 粒度未生效（如仅请求 `word`），或模型无句级时间戳能力 |
+| `segments: []`（verbose） | `segment` 生效且具备能力，但音频内无语音 |
 | `segments: []`（diarized） | 有说话人能力，但音频内无语音 |
 | `words: null` | 未请求词级，或模型无此能力 |
 | `words: []` | 请求了且模型有此能力，但没有对齐结果 |
@@ -424,7 +437,7 @@
 ```json
 "x_gateway": {
   "model": "moss-transcribe-diarize",
-  "spec_version": "2026-11-26",
+  "spec_version": "2026-12-03",
   "degraded": [
     {
       "param": "languages",
@@ -494,8 +507,9 @@
 
 - 默认值不触发降级：如 `temperature` 声明 `unsupported`，但请求未传或传 `0` 时不记 `degraded`。
 - 空数组视为未提供，不触发 `min_items`。
-- 显式请求 `timestamp_granularities=word` 而模型 `values` 只含 `segment` → 值不在枚举中 → 按 `on_unsupported` 处理；输出通道类参数 MUST 为 `reject`，返回 **422**。
+- 在 `response_format=verbose_json` 下显式请求 `timestamp_granularities=word` 而模型 `values` 只含 `segment` → 值不在枚举中 → 按 `on_unsupported` 处理；输出通道类参数 MUST 为 `reject`，返回 **422**。其他格式忽略该参数，不做能力校验。
 - `response_format=diarized_json` 不在模型的 `values` 中 → 同理返回 422。
+- 模型 `segment`、`word` 时间能力都不具备时请求 `response_format=srt|vtt` → **422 `unsupported_parameter`**；该模型不得在 `values` 中声明这些格式（见 §5.4）。
 - `chunking_strategy=vad/fixed` 不在 `values` 中 → 返回 422。
 
 ### 6.2 `strict` 契约
@@ -527,6 +541,8 @@
 
 ## 7. 错误
 
+**engine 模式适用范围。** 本错误信封与状态码适用于 `register_routes` 覆盖的 `/v1/audio/transcriptions`（或 script 模式的服务）。host 默认的 `ServeEngine.transcribe` 路由只提供标准 OpenAI 子集，并使用 host 信封（`{"error": {…}}`，仅 400/500）；需要下列契约时请使用覆盖路由。
+
 统一 OpenAI 形状：
 
 ```json
@@ -543,7 +559,6 @@
 | code | HTTP | 场景 |
 |---|---|---|
 | `invalid_request_error` | 400 / 415 | 空文件、数量/数值范围越界、数组格式非法、`known_speaker_*` 长度不一致、不支持的音频格式、multipart 解析失败 |
-| `model_not_found` | 404 | `model` 不在服务列表 |
 | `audio_too_long` | 413 | 超过 `max_audio_seconds` 或 `max_timestamped_audio_seconds` |
 | `unsupported_parameter` | 422 | 请求值不在 `values` 枚举中且 `on_unsupported=reject`；`support=unsupported` 且 `on_unsupported=reject`；`strict=true` 将 `degrade` 升级；流式请求 |
 | `inference_failed` | 500 | 模型异常；**不透传堆栈** |
@@ -562,7 +577,7 @@
 
 ## 9. 版本化
 
-- `GET /v1/audio/spec` 返回 `{"spec_version":"2026-11-26","models":[...]}`。
+- `GET /v1/audio/spec` 返回 `{"spec_version":"2026-12-03","models":[...]}`。
 - 参数只增不删；废弃走 `Deprecation` 响应头 + 变更记录。
 - 能力表变化视为**向后兼容**（客户端 MUST 每次启动读取，禁止硬编码）。
 - 响应新增字段视为兼容；删除/改语义必须升版本。
@@ -571,6 +586,7 @@
 
 | 版本 | 变更 | 兼容性 |
 |---|---|---|
+| `2026-12-03` | `timestamp_granularities[]` 默认值改为 `["segment"]`，且仅对 `verbose_json` 生效（其他格式忽略）；`verbose_json` 的 `segments` 仅在 `segment` 生效（默认）时为必需，仅请求 `word` 时允许为 `null`；`srt`/`vtt` 明确为每个 segment 一条 cue，时间格式遵循 OpenAI 参考实现，正文 `-->` 转义为非强制（SHOULD），且不受 `timestamp_granularities` 影响；`segment` 与 `word` 时间都不支持的模型必须对 `srt`/`vtt` 返回 422，不得伪造 cue | **兼容**：默认值与 OpenAI 对齐，原本在 `verbose_json` 返回 `segments` 的实现不受影响 |
 | `2026-11-26` | `/v1/audio/spec.models[]` 改为 `description`（可选）+ `parameters`（必填，逐 OpenAI 参数声明 `support`/`values`/`min_items`/`max_items`/`on_unsupported`）+ `limits`（资源硬边界）+ `extensions`（自定义 `x_*` 参数）；删除 `capabilities`/`params`；新增 `languages[]`、`known_speaker_names[]`、`known_speaker_references[]`、`include[]`、`response_format=diarized_json`；响应拆为 `Transcription` / `TranscriptionVerbose` / `TranscriptionDiarized`；`usage` 改为 `{type:"duration",seconds}` | **不兼容**：模型能力声明、`usage`、响应形状均变化 |
 | `2026-11-25` | `capabilities.languages` → `supported_languages`；请求/能力字段 `hotwords` → `keywords` | **不兼容**：字段改名 |
 | `2026-11-01` | 初版 | — |
@@ -581,10 +597,10 @@
 
 1. 实现“原生输出 → 内部结果”的转换层，协议层不直接依赖模型原始输出。
 2. 在 `/v1/audio/spec.models[]` 声明 `description`（可选）、`parameters`、`limits`；`parameters` MUST 覆盖全部 OpenAI 参数。
-3. 逐参数填写 `support`、`values`、`min_items` / `max_items`、`on_unsupported`；自定义参数放 `extensions`。
+3. 逐参数填写 `support`、`values`、`min_items` / `max_items`、`on_unsupported`；自定义参数放 `extensions`；若声明 `srt`/`vtt`，模型必须具备 segment 或 word 级时间能力。
 4. 核对 §6：数值/数量越界一律 400；枚举值越界与 `support=unsupported` 按其 `on_unsupported` 处理；输出通道类参数 MUST NOT 声明 `degrade`。
 5. 用该模型的真实输出验证转换、归一化与渲染路径，并覆盖 HTTP 契约（`/v1/audio/spec`、`parameters` 覆盖、400/422 区分、`strict`、`degraded`、三类响应形状、错误码）。
-6. 确认 `segments` 单调、时间戳落在音频范围内。
+6. `segments` 存在时，确认其单调、时间戳落在音频范围内。
 7. 确认降级项写入 `x_gateway.degraded`；数值/数量越界返回 400；枚举值不在 `values` 或 `support=unsupported` 且 `on_unsupported=reject` 返回 422。
 8. 若模型只有超长句，允许在**已有对齐信息**上按标点重新切分，并在 `x_gateway.provider.segmentation` 标注 `punctuation`；**禁止**按字数均分时间。
 
@@ -603,8 +619,7 @@
 
 ### 11.2 `model` 字段
 
-- 单模型 server 的 `model` MUST 精确匹配其固定 id，不做别名。
-- 不匹配时返回 `404 model_not_found`，`details.available` 只含该 id。这样同一份 OpenAI SDK 代码在单模型 server 与多模型网关之间切换时无需改动。
+`model` 的处理遵循 [`bundle_publish_standard.zh-CN.md`](bundle_publish_standard.zh-CN.md) §4.3.1：转发值是不透明字段，不得用 `model_id` 校验；本规范不额外增加匹配要求。
 
 ### 11.3 可以简化
 
@@ -613,7 +628,6 @@
 | 多模型注册与切换 | 固定一个模型实现 |
 | 能力协商缓存 | 常量 `parameters` + `limits` |
 | 跨模型差异处理 | 只处理本模型已知的取值/能力校验点 |
-| `model_not_found` 的可用列表 | 固定 id 校验 |
 
 ### 11.4 配置与加载
 

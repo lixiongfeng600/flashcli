@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/aodianyun/flashcli/go/internal/modelview"
 	"io"
 	"mime/multipart"
 	"net"
@@ -54,8 +55,8 @@ type flipSource struct {
 	caps  []string
 }
 
-func (s *flipSource) Models(context.Context) ([]host.Model, error) {
-	return []host.Model{{
+func (s *flipSource) Models(context.Context) ([]modelview.Model, error) {
+	return []modelview.Model{{
 		Ref: s.ref, CacheKey: "demo/1", BundleCached: true,
 		WeightsCached: s.ready.Load(), Serve: true, Capabilities: s.caps,
 	}}, nil
@@ -81,6 +82,7 @@ func gatewayTestServer(t *testing.T, source Source, launcher Launcher, inspect f
 	})
 	srv := &Server{
 		Source:                   source,
+		Catalog:                  identityCatalog{},
 		Manager:                  manager,
 		Scheduler:                scheduler,
 		Jobs:                     NewJobManager(),
@@ -385,7 +387,7 @@ func TestGatewayValidationAndCapabilityErrors(t *testing.T) {
 	launcher := &gatewayLauncher{endpoint: "http://127.0.0.1:1"}
 	s := gatewayTestServer(t, source, launcher, gatewayInspect(source.caps, gpuManifest(t)))
 
-	rec, body := call(t, s.Handler(), http.MethodPost, "/v1/chat/completions", `{"model":"demo:1","messages":[]}`)
+	rec, body := call(t, s.Handler(), http.MethodPost, "/v1/chat/completions", `{"model":"short","messages":[]}`)
 	if rec.Code != http.StatusBadRequest || body["error"].(map[string]any)["code"] != "invalid_model" {
 		t.Fatalf("short model = %d: %v", rec.Code, body)
 	}
